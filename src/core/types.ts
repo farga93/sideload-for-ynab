@@ -17,6 +17,8 @@ export interface AccountInfo {
 
 /** Body of GET /api/config. */
 export interface ConfigResponse {
+  /** ISO 4217 currency of the YNAB budget: every amount sent is converted into it. */
+  budgetCurrency: string;
   accounts: AccountInfo[];
 }
 
@@ -47,7 +49,7 @@ export interface ParseResult {
   skipped: SkippedRow[];
 }
 
-/** Transaction ready for YNAB: amount in CHF milliunits. */
+/** Transaction ready for YNAB: amount in milliunits of the budget currency. */
 export interface Transaction {
   date: string;
   amount: number;

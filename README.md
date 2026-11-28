@@ -15,9 +15,9 @@ Sideload for YNAB is an independent project. It is not affiliated with, sponsore
 - **Your accounts**: you list the YNAB accounts to feed, each with its currency and the bank formats that usually go to it. The app proposes the account and remembers your last choice for each format, e.g. a BCV savings account next to the private one.
 - **Yuh**: reads the CSV export from the Yuh app (Account → Documents) as is.
 - **BCV**: reads the "Liste des opérations" xlsx export from BCV e-banking.
-- **EUR → CHF**: converts EUR transactions at the official ECB rate of the transaction day, or of the previous business day for weekends and holidays. The original amount stays in the memo, e.g. `12.50 EUR @ 0.9312`, so a single-currency CHF budget keeps a correct balance.
+- **Currency conversion**: converts transactions in another currency than your YNAB budget's into it, at the official ECB rate of the transaction day, or of the previous business day for weekends and holidays. The original amount stays in the memo, e.g. `12.50 EUR @ 0.9312`, so a single-currency budget keeps a correct balance. Works for the about 30 currencies the ECB publishes (EUR, USD, GBP, CHF, JPY…), for the budget as for the transactions.
 - **No duplicates**: each transaction gets an `import_id` in YNAB's own format. Re-importing a file, or exports with overlapping dates, does not create duplicates.
-- **Review first**: the app shows every transaction before sending, and lists every row it leaves out (currency exchanges, securities trades, unsupported currencies) with the reason.
+- **Review first**: the app shows every transaction before sending, and lists every row it leaves out (currency exchanges, securities trades, currencies without an ECB rate) with the reason.
 - **Review in YNAB**: transactions arrive unapproved and without a category. YNAB's own payee matching suggests the categories.
 - **Android share target**: once installed as a PWA, the app appears in the Android share menu.
 
@@ -27,7 +27,7 @@ Sideload for YNAB is an independent project. It is not affiliated with, sponsore
 Phone or PC (browser)                           Cloudflare Worker            YNAB API
 ┌──────────────────────────────────┐           ┌──────────────────┐
 │ bank file → detect format → parse│  JSON     │ POST /api/import │  POST
-│ → EUR→CHF (ECB rates) → review   │ ────────► │ check secret     │ ──────► transactions
+│ → convert (ECB rates) → review   │ ────────► │ check secret     │ ──────► transactions
 │ → choose account → send          │           │ validate batch   │
 └──────────────────────────────────┘           │ add YNAB token   │
                                                └──────────────────┘
@@ -62,8 +62,11 @@ You need a YNAB account, a free Cloudflare account and Node.js 22 (`.nvmrc` is p
    npx wrangler secret put YNAB_TOKEN
    npx wrangler secret put APP_SECRET
    npx wrangler secret put YNAB_PLAN_ID
+   npx wrangler secret put BUDGET_CURRENCY
    npx wrangler secret put ACCOUNTS
    ```
+
+   `BUDGET_CURRENCY` is the ISO code of your YNAB plan's currency, e.g. `CHF`: every amount is converted into it before sending.
 
    `ACCOUNTS` is a JSON list, typed on one line, of the YNAB accounts to feed:
 
@@ -75,12 +78,12 @@ You need a YNAB account, a free Cloudflare account and Node.js 22 (`.nvmrc` is p
 
    - `key`: short identifier (lowercase letters, digits and `-`), sent by the page.
    - `label`: name shown in the app.
-   - `currency`: currency of the account, used for formats without a currency column. EUR accounts are converted to CHF; other currencies are not supported yet.
+   - `currency`: currency of the account, used for formats without a currency column. An account in another currency than the budget's is converted like any foreign transaction.
    - `formats`: names of the bank formats (as shown in the app's format list) that usually go to this account, so the app can propose it. Optional.
 
    To change an account later, run `npx wrangler secret put ACCOUNTS` again with the whole list.
 
-   **Upgrading a Worker deployed before configurable accounts** (with `YNAB_PLAN_ID`, `YNAB_ACCOUNT_YUH` and `YNAB_ACCOUNT_BCV` in `wrangler.jsonc`): a secret cannot take the name of a variable that is still deployed, so run `npm run deploy` first, which removes those variables, then put the `YNAB_PLAN_ID` and `ACCOUNTS` secrets. In between, imports fail with "ACCOUNTS is not set" and nothing is sent.
+   **Upgrading a Worker deployed before configurable accounts** (with `YNAB_PLAN_ID`, `YNAB_ACCOUNT_YUH` and `YNAB_ACCOUNT_BCV` in `wrangler.jsonc`): a secret cannot take the name of a variable that is still deployed, so run `npm run deploy` first, which removes those variables, then put the `YNAB_PLAN_ID`, `BUDGET_CURRENCY` and `ACCOUNTS` secrets. In between, imports fail with "ACCOUNTS is not set" and nothing is sent.
 
 4. **Deploy**
 
@@ -115,6 +118,7 @@ npm run worker:dev     # build + local Worker with API on http://127.0.0.1:8787
 YNAB_TOKEN="..."
 APP_SECRET="local-test-secret"
 YNAB_PLAN_ID="..."
+BUDGET_CURRENCY="CHF"
 ACCOUNTS='[{"key":"yuh","label":"Yuh","currency":"CHF","ynabAccountId":"...","formats":["CH Yuh"]}]'
 ```
 
@@ -138,7 +142,7 @@ Never commit real bank exports. Fixtures in `test/fixtures/` and `test/helpers/`
 
 ## Limitations
 
-- Only CHF and EUR rows are imported. Other currencies are listed as skipped.
+- Only currencies with an ECB reference rate can be converted; rows in other currencies are listed as skipped. A row from today is only imported once the ECB has published the day's rate (around 16:00 CET).
 - bank2ynab formats that need one of its Python plugins (PDF, xls, custom parsing) cannot be read in the browser; they are not offered.
 - Bank export formats can change without notice; the formats rely on the current column layout.
 - BCV truncates transaction labels to about 22 characters.

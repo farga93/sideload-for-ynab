@@ -10,6 +10,7 @@ const env: Env = {
   YNAB_TOKEN: "ynab-token",
   APP_SECRET: "app-secret",
   YNAB_PLAN_ID: "plan-1",
+  BUDGET_CURRENCY: "CHF",
   ACCOUNTS: JSON.stringify(accounts),
   YNAB_API_BASE: "https://api.ynab.com/v1/plans",
 };
@@ -149,13 +150,14 @@ describe("handleConfig", () => {
   const get = (secret = "app-secret", method = "GET") =>
     new Request("https://x/api/config", { method, headers: { Authorization: `Bearer ${secret}` } });
 
-  it("returns the accounts without their YNAB IDs", async () => {
+  it("returns the budget currency and the accounts without their YNAB IDs", async () => {
     const res = await handleConfig(get(), env);
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("no-store");
     const text = await res.text();
     expect(text).not.toMatch(/acc-|ynabAccountId/);
     expect(JSON.parse(text)).toEqual({
+      budgetCurrency: "CHF",
       accounts: [
         { key: "yuh", label: "Yuh", currency: "CHF", formats: ["CH Yuh"] },
         { key: "bcv-savings", label: "BCV savings", currency: "CHF", formats: ["CH BCV"] },
@@ -169,6 +171,12 @@ describe("handleConfig", () => {
 
   it("only answers GET", async () => {
     expect((await handleConfig(get("app-secret", "POST"), env)).status).toBe(405);
+  });
+
+  it.each(["", "chf", "CHFX"])("reports a missing or invalid BUDGET_CURRENCY (%j)", async (value) => {
+    const res = await handleConfig(get(), { ...env, BUDGET_CURRENCY: value });
+    expect(res.status).toBe(500);
+    expect(await res.text()).toMatch(/BUDGET_CURRENCY must be an ISO 4217 code/);
   });
 
   it("reports an invalid ACCOUNTS without repeating its content", async () => {

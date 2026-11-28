@@ -1,13 +1,10 @@
 import type { BankProfile } from "./catalog";
 import { profilesForFilename } from "./catalog";
-import { convertEurToChf, type RateTable } from "./fx";
+import { convert, CURRENCY_CODE, type RateTable } from "./fx";
 import { assignImportIds } from "./importId";
 import { isBcvExport, parseBcv } from "./parsers/bcv";
 import { decodeText, parseWithProfile } from "./profile";
 import type { AccountInfo, ParsedRow, ParseResult, SkippedRow, Transaction } from "./types";
-
-/** Currency of the YNAB budget. */
-export const BUDGET_CURRENCY = "CHF";
 
 export interface ProfileMatch {
   profile: BankProfile;
@@ -68,18 +65,44 @@ export function suggestAccount(
   return accounts.find((a) => a.key === remembered) ?? accounts.find((a) => a.formats.includes(profileName));
 }
 
-/** Date range [min, max] of the EUR rows, so only the needed rates are fetched. */
-export function eurDateRange(rows: ParsedRow[]): { from: string; to: string } | undefined {
-  const dates = rows.filter((r) => r.currency === "EUR").map((r) => r.date).sort();
-  return dates.length ? { from: dates[0]!, to: dates[dates.length - 1]! } : undefined;
+/**
+ * Currencies to convert into the budget currency and the date range [from, to] of their
+ * rows, so only the needed rates are fetched. Undefined when there is nothing to convert.
+ */
+export function foreignRange(
+  rows: ParsedRow[],
+  budgetCurrency: string,
+): { currencies: string[]; from: string; to: string } | undefined {
+  const foreign = rows.filter(
+    (r) => r.currency !== "" && r.currency !== budgetCurrency && CURRENCY_CODE.test(r.currency),
+  );
+  if (!foreign.length) return undefined;
+  const dates = foreign.map((r) => r.date).sort();
+  return {
+    currencies: [...new Set(foreign.map((r) => r.currency))].sort(),
+    from: dates[0]!,
+    to: dates[dates.length - 1]!,
+  };
 }
 
 export interface Prepared {
   transactions: Transaction[];
   /** Rows skipped by the parser or for lack of an exchange rate. */
   skipped: SkippedRow[];
-  /** Some amounts have no known currency (no account chosen yet): shown as is, not sendable. */
+  /**
+   * Amounts are not known in the budget currency (no account chosen yet, or the budget
+   * currency is not known yet): shown as in the file, not sendable.
+   */
   unknownCurrency: boolean;
+}
+
+export interface PrepareOptions {
+  /** Currency of the YNAB budget (from `/api/config`); undefined until known. */
+  budgetCurrency: string | undefined;
+  /** ECB rates covering the rows in another currency (`fetchRates`). */
+  rates: RateTable;
+  /** Set when the rates could not be fetched. */
+  ratesError?: string;
 }
 
 /** YNAB limits, also enforced by the Worker (UTF-16 length). */
@@ -87,21 +110,24 @@ export const MAX_PAYEE = 200;
 export const MAX_MEMO = 500;
 
 /**
- * Sorts by date (stable), assigns import_ids, then converts EUR to CHF.
+ * Sorts by date (stable), assigns import_ids, then converts the rows in another currency
+ * into the budget currency.
  *
  * import_ids are assigned to every row before any can be skipped, so a row skipped today
  * (rate not published yet) does not shift the occurrence numbers of the others when the
- * file is imported again. EUR rows are numbered in their own `EUR:` namespace from their
- * original amount, so they can never take the ID of a CHF row.
+ * file is imported again. Rows in another currency are numbered in their own namespace
+ * (`EUR:`, `USD:`…) from their original amount, so they can never take the ID of a row
+ * in the budget currency and do not depend on the rate.
  *
- * `ratesError` is set when the rates could not be fetched: EUR rows are then skipped
- * with that reason and the CHF rows can still be imported.
+ * When the rates could not be fetched (`ratesError`), only the rows in another currency
+ * are skipped with that reason; the others can still be imported. Without a budget
+ * currency, nothing is converted and the result is `unknownCurrency`.
  */
-export function prepare(result: ParseResult, rates: RateTable, ratesError?: string): Prepared {
+export function prepare(result: ParseResult, { budgetCurrency, rates, ratesError }: PrepareOptions): Prepared {
   const skipped = [...result.skipped];
   const sorted = [...result.rows].sort((a, b) => a.date.localeCompare(b.date));
   const rows = assignImportIds(sorted, (row) =>
-    row.currency === BUDGET_CURRENCY || row.currency === "" ? "YNAB" : row.currency,
+    row.currency === budgetCurrency || row.currency === "" ? "YNAB" : row.currency,
   );
   const transactions: Transaction[] = [];
   for (const row of rows) {
@@ -109,22 +135,23 @@ export function prepare(result: ParseResult, rates: RateTable, ratesError?: stri
       skipped.push({ line: row.line ?? 0, reason, raw: `${row.date} | ${row.payee}${row.memo ? ` | ${row.memo}` : ""}` });
     let amount = row.amount;
     let memo = row.memo;
-    if (row.currency === "EUR") {
+    if (budgetCurrency && row.currency !== "" && row.currency !== budgetCurrency) {
+      if (!CURRENCY_CODE.test(row.currency)) {
+        skip(`Unsupported currency: ${row.currency}`);
+        continue;
+      }
       if (ratesError) {
         skip(`${ratesError}: import this row again later`);
         continue;
       }
       try {
-        const fx = convertEurToChf(row.amount, rates, row.date);
+        const fx = convert(row.amount, row.currency, budgetCurrency, rates, row.date);
         amount = fx.amount;
         memo = memo ? `${truncate(memo, MAX_MEMO - fx.note.length - 3)} · ${fx.note}` : fx.note;
       } catch (e) {
         skip((e as Error).message);
         continue;
       }
-    } else if (row.currency !== BUDGET_CURRENCY && row.currency !== "") {
-      skip(`Unsupported currency: ${row.currency}`);
-      continue;
     }
     transactions.push({
       date: row.date,
@@ -135,7 +162,11 @@ export function prepare(result: ParseResult, rates: RateTable, ratesError?: stri
     });
   }
   skipped.sort((a, b) => a.line - b.line);
-  return { transactions, skipped, unknownCurrency: result.rows.some((r) => r.currency === "") };
+  return {
+    transactions,
+    skipped,
+    unknownCurrency: !budgetCurrency || result.rows.some((r) => r.currency === ""),
+  };
 }
 
 /** Shortens text to at most `max` UTF-16 units, without splitting a character, ending with "…". */

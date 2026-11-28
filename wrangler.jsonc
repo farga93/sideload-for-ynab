@@ -18,5 +18,5 @@
     "SOURCE_URL": "https://github.com/farga93/sideload-for-ynab"
   }
   // Personal settings are secrets, never written in this file (see README, "Configure the Worker"):
-  // npx wrangler secret put YNAB_TOKEN | APP_SECRET | YNAB_PLAN_ID | ACCOUNTS
+  // npx wrangler secret put YNAB_TOKEN | APP_SECRET | YNAB_PLAN_ID | BUDGET_CURRENCY | ACCOUNTS
 }

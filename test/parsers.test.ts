@@ -1,3 +1,4 @@
+import type { RateTable } from "../src/core/fx";
 import type { ParseResult } from "../src/core/types";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -6,7 +7,7 @@ import { parseBcv, splitLabel } from "../src/core/parsers/bcv";
 import { PROFILES } from "../src/core/catalogData";
 import {
   detectProfiles,
-  eurDateRange,
+  foreignRange,
   MAX_MEMO,
   parseExport,
   prepare,
@@ -118,7 +119,7 @@ describe("parseBcv", () => {
 
   it("keeps import_ids stable when a later export adds a same-day, same-amount operation", () => {
     const ids = (ops: Parameters<typeof buildBcvXlsx>[0]) =>
-      prepare(parseBcv(buildBcvXlsx(ops)), {}).transactions.map((t) => `${t.payee_name} ${t.import_id}`);
+      prepare(parseBcv(buildBcvXlsx(ops)), { budgetCurrency: "CHF", rates: {} }).transactions.map((t) => `${t.payee_name} ${t.import_id}`);
     const a = { date: "11.11.2026", label: "PMT TWINT CAFE A", debit: "5.0" };
     const b = { date: "11.11.2026", label: "PMT TWINT CAFE B", debit: "5.0" };
     expect(ids([a])).toEqual(["CAFE A YNAB:-5000:2026-11-11:1"]);
@@ -166,16 +167,18 @@ describe("detectProfiles", () => {
 
 describe("prepare", () => {
   // 2026-11-07 is a Saturday: Friday the 6th's rate applies.
-  const rates = { "2026-11-06": 0.9312, "2026-11-09": 0.93 };
+  const rates = { "2026-11-06": { CHF: 0.9312 }, "2026-11-09": { CHF: 0.93 } };
+  const chf = (r: RateTable = {}, ratesError?: string) => ({ budgetCurrency: "CHF", rates: r, ratesError });
   const result = parseExport(yuhBytes, yuhProfile);
 
-  it("only requests rates for the EUR rows' period", () => {
-    expect(eurDateRange(result.rows)).toEqual({ from: "2026-11-07", to: "2026-11-09" });
-    expect(eurDateRange(parseBcv(bcvBytes).rows)).toBeUndefined();
+  it("only requests rates for the currencies and period of the rows to convert", () => {
+    expect(foreignRange(result.rows, "CHF")).toEqual({ currencies: ["EUR", "USD"], from: "2026-11-07", to: "2026-11-12" });
+    expect(foreignRange(result.rows, "EUR")).toEqual({ currencies: ["CHF", "USD"], from: "2026-11-06", to: "2026-11-12" });
+    expect(foreignRange(parseBcv(bcvBytes).rows, "CHF")).toBeUndefined();
   });
 
   it("converts EUR to CHF and assigns stable import_ids", () => {
-    const { transactions } = prepare(result, rates);
+    const { transactions } = prepare(result, chf(rates));
     expect(transactions.map((t) => [t.import_id, t.payee_name, t.memo])).toEqual([
       ["YNAB:-6700:2026-11-06:1", "BOULANGERIEDUCOIN", "Twint à BOULANGERIEDUCOIN"],
       ["YNAB:-1790:2026-11-06:1", "EPICERIEDUCOIN", "Twint à EPICERIEDUCOIN"],
@@ -187,49 +190,50 @@ describe("prepare", () => {
   });
 
   it("sorts transactions by ascending date", () => {
-    const dates = prepare(parseBcv(bcvBytes), {}).transactions.map((t) => t.date);
+    const dates = prepare(parseBcv(bcvBytes), chf()).transactions.map((t) => t.date);
     expect(dates).toEqual([...dates].sort());
   });
 
   it("skips an EUR row without an available rate instead of importing it in EUR", () => {
-    const { transactions, skipped } = prepare(result, {});
+    const { transactions, skipped } = prepare(result, chf());
     expect(transactions).toHaveLength(4);
-    expect(skipped.filter((s) => /No EUR→CHF rate/.test(s.reason))).toHaveLength(2);
+    expect(skipped.filter((s) => /No ECB rate for CHF/.test(s.reason))).toHaveLength(2);
   });
 
   it("flags rows in an unknown currency (no account chosen) without converting them", () => {
     const rows = [{ date: "2026-11-10", amount: -5000, currency: "", payee: "X" }];
-    const prepared = prepare({ profile: "test", rows, skipped: [] }, {});
+    const prepared = prepare({ profile: "test", rows, skipped: [] }, chf());
     expect(prepared.unknownCurrency).toBe(true);
     expect(prepared.transactions.map((t) => t.amount)).toEqual([-5000]);
-    expect(prepare(parseExport(yuhBytes, yuhProfile), {}).unknownCurrency).toBe(false);
-    expect(prepare(parseBcv(bcvBytes), {}).unknownCurrency).toBe(true);
-    expect(prepare(withAccountCurrency(parseBcv(bcvBytes), "CHF"), {}).unknownCurrency).toBe(false);
+    expect(prepare(parseExport(yuhBytes, yuhProfile), chf()).unknownCurrency).toBe(false);
+    expect(prepare(parseBcv(bcvBytes), chf()).unknownCurrency).toBe(true);
+    expect(prepare(withAccountCurrency(parseBcv(bcvBytes), "CHF"), chf()).unknownCurrency).toBe(false);
   });
 
   it("gives the BCV rows of a CHF account the same import_ids as before accounts were configurable", () => {
-    const ids = prepare(withAccountCurrency(parseBcv(bcvBytes), "CHF"), {}).transactions.map((t) => t.import_id);
+    const ids = prepare(withAccountCurrency(parseBcv(bcvBytes), "CHF"), chf()).transactions.map((t) => t.import_id);
     expect(ids.every((id) => id.startsWith("YNAB:"))).toBe(true);
-    expect(ids).toEqual(prepare(parseBcv(bcvBytes), {}).transactions.map((t) => t.import_id));
+    expect(ids).toEqual(prepare(parseBcv(bcvBytes), chf()).transactions.map((t) => t.import_id));
   });
 
   it("converts the rows of an EUR account, numbered in the EUR namespace", () => {
-    const { transactions } = prepare(withAccountCurrency(parseBcv(bcvBytes), "EUR"), { "2026-11-09": 0.93 });
+    const { transactions } = prepare(withAccountCurrency(parseBcv(bcvBytes), "EUR"), chf({ "2026-11-09": { CHF: 0.93 } }));
     expect(transactions[0]).toMatchObject({ amount: 53520, import_id: "EUR:57550:2026-11-09:1" });
   });
 
   it("still imports the CHF rows when the rates could not be fetched", () => {
-    const { transactions, skipped } = prepare(result, {}, "ECB rates unavailable (HTTP 503)");
+    const { transactions, skipped } = prepare(result, chf({}, "ECB rates unavailable (HTTP 503)"));
     expect(transactions).toHaveLength(4);
-    expect(skipped.filter((s) => s.reason.startsWith("ECB rates unavailable (HTTP 503)"))).toHaveLength(2);
+    // The two EUR rows and the USD row.
+    expect(skipped.filter((s) => s.reason.startsWith("ECB rates unavailable (HTTP 503)"))).toHaveLength(3);
   });
 
   it("keeps CHF import_ids unchanged whether or not a same-day EUR row could be converted", () => {
     const parsed = (rows: ParseResult["rows"]): ParseResult => ({ profile: "test", rows, skipped: [] });
     const eur = { date: "2026-11-10", amount: -5380, currency: "EUR", payee: "EUR SHOP" };
-    const chf = { date: "2026-11-10", amount: -5000, currency: "CHF", payee: "CHF SHOP" };
-    const before = prepare(parsed([eur, chf]), {}); // rate not published yet: EUR row skipped
-    const after = prepare(parsed([eur, chf]), { "2026-11-10": 0.9294 }); // converts to -5.00 CHF
+    const chfRow = { date: "2026-11-10", amount: -5000, currency: "CHF", payee: "CHF SHOP" };
+    const before = prepare(parsed([eur, chfRow]), chf()); // rate not published yet: EUR row skipped
+    const after = prepare(parsed([eur, chfRow]), chf({ "2026-11-10": { CHF: 0.9294 } })); // converts to -5.00 CHF
     expect(before.transactions.map((t) => t.import_id)).toEqual(["YNAB:-5000:2026-11-10:1"]);
     expect(after.transactions.map((t) => [t.amount, t.import_id])).toEqual([
       [-5000, "EUR:-5380:2026-11-10:1"],
@@ -239,10 +243,52 @@ describe("prepare", () => {
 
   it("truncates long payees and memos to YNAB's limits, keeping the FX note", () => {
     const row = { date: "2026-11-09", amount: -1000, currency: "EUR", payee: "P".repeat(300), memo: "M".repeat(600) };
-    const [t] = prepare({ profile: "test", rows: [row], skipped: [] }, { "2026-11-09": 0.93 }).transactions;
+    const [t] = prepare({ profile: "test", rows: [row], skipped: [] }, chf({ "2026-11-09": { CHF: 0.93 } })).transactions;
     expect(t!.payee_name).toHaveLength(200);
     expect(t!.memo!.length).toBeLessThanOrEqual(MAX_MEMO);
     expect(t!.memo).toMatch(/· 1\.00 EUR @ 0\.9300$/);
+  });
+
+  it("converts any ECB currency, numbered in its own namespace", () => {
+    // 2026-11-12: 1 EUR = 0.93 CHF = 1.10 USD, so -80.00 USD = -67.64 CHF.
+    const table = { ...rates, "2026-11-12": { CHF: 0.93, USD: 1.1 } };
+    const usd = prepare(result, chf(table)).transactions.find((t) => t.import_id.startsWith("USD:"));
+    expect(usd).toMatchObject({
+      import_id: "USD:-80000:2026-11-12:1",
+      amount: -67640,
+      memo: "Hôtel Exemple NEW YORK, US · 80.00 USD @ 0.8455",
+    });
+  });
+
+  it("skips a currency the ECB does not publish", () => {
+    const row = { date: "2026-11-12", amount: -1000, currency: "XYZ", payee: "X" };
+    const { skipped } = prepare({ profile: "test", rows: [row], skipped: [] }, chf({ "2026-11-12": { CHF: 0.93 } }));
+    expect(skipped.map((s) => s.reason)).toEqual(["No ECB rate for XYZ"]);
+  });
+
+  it("skips a currency that is not an ISO code without asking for its rate", () => {
+    const rows = [
+      { date: "2026-11-12", amount: -1000, currency: "USD&base=GBP", payee: "X" },
+      { date: "2026-11-12", amount: -2000, currency: "€", payee: "Y" },
+    ];
+    expect(foreignRange(rows, "CHF")).toBeUndefined();
+    const { skipped } = prepare({ profile: "test", rows, skipped: [] }, chf({}, "ECB rates unavailable (HTTP 503)"));
+    expect(skipped.map((s) => s.reason)).toEqual(["Unsupported currency: USD&base=GBP", "Unsupported currency: €"]);
+  });
+
+  it("converts into an EUR budget, the budget's rows keeping the YNAB namespace", () => {
+    const table = { "2026-11-09": { CHF: 0.93 } };
+    const prepared = prepare(withAccountCurrency(parseBcv(bcvBytes), "CHF"), { budgetCurrency: "EUR", rates: table });
+    // 57.55 CHF / 0.93 = 61.88 EUR
+    expect(prepared.transactions[0]).toMatchObject({ amount: 61880, import_id: "CHF:57550:2026-11-09:1" });
+    const eur = prepare(withAccountCurrency(parseBcv(bcvBytes), "EUR"), { budgetCurrency: "EUR", rates: {} });
+    expect(eur.transactions[0]).toMatchObject({ amount: 57550, import_id: "YNAB:57550:2026-11-09:1" });
+  });
+
+  it("converts nothing and sends nothing while the budget currency is unknown", () => {
+    const prepared = prepare(result, { budgetCurrency: undefined, rates: {} });
+    expect(prepared.unknownCurrency).toBe(true);
+    expect(prepared.skipped).toHaveLength(result.skipped.length);
   });
 });
 

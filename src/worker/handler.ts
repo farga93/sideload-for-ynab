@@ -13,6 +13,8 @@ export interface Env {
   YNAB_TOKEN: string;
   APP_SECRET: string;
   YNAB_PLAN_ID: string;
+  /** ISO 4217 currency of the YNAB plan (e.g. CHF), returned to the page, which converts into it. */
+  BUDGET_CURRENCY: string;
   /** JSON array of accounts, see `parseAccounts`. */
   ACCOUNTS: string;
   /** Variable (wrangler.jsonc). E.g. https://api.ynab.com/v1/plans; configurable in case the API keeps /budgets. */
@@ -25,17 +27,22 @@ export interface Account extends AccountInfo {
 }
 
 /**
- * GET /api/config: the configured accounts without their YNAB IDs, so the page can offer
- * them. Behind the app secret like the import, since labels and formats are personal.
+ * GET /api/config: the budget currency and the configured accounts without their YNAB
+ * IDs, so the page can offer them and convert amounts. Behind the app secret like the
+ * import, since labels and formats are personal.
  */
 export async function handleConfig(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
   if (!(await secretMatches(request.headers.get("Authorization"), env.APP_SECRET))) {
     return json({ error: "Invalid app secret" }, 401);
   }
+  if (!/^[A-Z]{3}$/.test(env.BUDGET_CURRENCY ?? "")) {
+    return json({ error: "Worker misconfigured: BUDGET_CURRENCY must be an ISO 4217 code such as \"CHF\"" }, 500);
+  }
   const accounts = parseAccounts(env.ACCOUNTS);
   if (typeof accounts === "string") return json({ error: `Worker misconfigured: ACCOUNTS ${accounts}` }, 500);
   const body: ConfigResponse = {
+    budgetCurrency: env.BUDGET_CURRENCY,
     accounts: accounts.map(({ key, label, currency, formats }) => ({ key, label, currency, formats })),
   };
   return json(body, 200);

@@ -1,11 +1,9 @@
-import { fetchEurChfRates, todayIso, type RateTable } from "../core/fx";
-import { formatAmount } from "../core/money";
+import { fetchRates, formatIn, todayIso, type RateTable } from "../core/fx";
 import type { BankProfile } from "../core/catalog";
 import { PROFILES } from "../core/catalogData";
 import {
-  BUDGET_CURRENCY,
   detectProfiles,
-  eurDateRange,
+  foreignRange,
   parseExport,
   prepare,
   suggestAccount,
@@ -23,8 +21,8 @@ import {
 } from "../core/types";
 
 const SECRET_KEY = "app-secret";
-/** Accounts from GET /api/config (no YNAB IDs), kept to review files offline. */
-const ACCOUNTS_KEY = "accounts";
+/** GET /api/config (budget currency, accounts without YNAB IDs), kept to review files offline. */
+const CONFIG_KEY = "config";
 /** Prefix of the account last chosen for a format: "account-for:CH BCV" → "bcv-savings". */
 const ACCOUNT_FOR = "account-for:";
 
@@ -60,9 +58,11 @@ let loaded: { name: string; bytes: Uint8Array } | undefined;
 /** The file read with the chosen format, kept so another account does not read it again. */
 let parsed: ParseResult | undefined;
 /** What the review screen shows: `parsed` prepared for the chosen account. */
-let current: { profile: string; account?: AccountInfo; prepared: Prepared } | undefined;
-/** Configured accounts; undefined until the app secret has given access to them. */
-let accounts: AccountInfo[] | undefined = loadAccounts();
+let current: { profile: string; account?: AccountInfo; currency?: string; prepared: Prepared } | undefined;
+/** Configured accounts and budget currency; undefined until the app secret has given access to them. */
+let accounts: AccountInfo[] | undefined;
+let budgetCurrency: string | undefined;
+applyConfig(loadConfig());
 /** Account most recently chosen for `parsed` (by the user or suggested), even while still being prepared. */
 let chosenKey: string | undefined;
 /** True while batches are being sent: the review must not change under the user. */
@@ -106,17 +106,24 @@ function stored(key: string): string | undefined {
   }
 }
 
-// --- Accounts (GET /api/config)
+// --- Configuration (GET /api/config)
 
-function loadAccounts(): AccountInfo[] | undefined {
+function loadConfig(): ConfigResponse | undefined {
   try {
-    return toAccounts(JSON.parse(stored(ACCOUNTS_KEY) ?? "null"));
+    return toConfig(JSON.parse(stored(CONFIG_KEY) ?? "null"));
   } catch {
     return undefined;
   }
 }
 
-/** Account list from storage or from the Worker, keeping only well-formed entries. */
+/** Configuration from storage or from the Worker, keeping only well-formed accounts. */
+function toConfig(value: unknown): ConfigResponse | undefined {
+  const data = value as Partial<ConfigResponse> | null;
+  if (typeof data?.budgetCurrency !== "string" || !/^[A-Z]{3}$/.test(data.budgetCurrency)) return undefined;
+  const list = toAccounts(data.accounts);
+  return list && { budgetCurrency: data.budgetCurrency, accounts: list };
+}
+
 function toAccounts(value: unknown): AccountInfo[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
@@ -134,7 +141,7 @@ function toAccounts(value: unknown): AccountInfo[] | undefined {
   );
 }
 
-/** Refreshes the account list from the Worker. Offline, the list saved earlier is kept. */
+/** Refreshes the configuration from the Worker. Offline, the one saved earlier is kept. */
 async function fetchAccounts(): Promise<void> {
   const secret = loadSecret();
   if (!secret) return;
@@ -145,23 +152,29 @@ async function fetchAccounts(): Promise<void> {
     return; // offline: keep the saved list
   }
   if (res.status === 401) {
-    setAccounts(undefined);
+    setConfig(undefined);
     setStatus("App secret rejected. Check it in the settings.", "error");
     showSettings(true);
     return;
   }
   const data = (await res.json().catch(() => ({}))) as Partial<ConfigResponse> & { error?: string };
-  const list = res.ok ? toAccounts(data.accounts) : undefined;
-  if (!list) {
+  const config = res.ok ? toConfig(data) : undefined;
+  if (!config) {
     setStatus(`Cannot load the YNAB accounts: ${data.error ?? `HTTP error ${res.status}`}.`, "error");
     return;
   }
-  setAccounts(list);
+  setConfig(config);
 }
 
-function setAccounts(list: AccountInfo[] | undefined): void {
-  accounts = list;
-  store(ACCOUNTS_KEY, list ? JSON.stringify(list) : null);
+function applyConfig(config: ConfigResponse | undefined): void {
+  accounts = config?.accounts;
+  budgetCurrency = config?.budgetCurrency;
+}
+
+function setConfig(config: ConfigResponse | undefined): void {
+  applyConfig(config);
+  store(CONFIG_KEY, config ? JSON.stringify(config) : null);
+  const list = config?.accounts;
   // A file under review gets the new list, keeping the chosen account if it still exists.
   // Not during a send: the review stays as sent, the list is used for the next file.
   if (parsed && !sending) {
@@ -189,13 +202,13 @@ el.settingsForm.addEventListener("submit", (event) => {
   el.secret.value = "";
   showSettings(false);
   // The accounts belong to the previous secret: they come back from the Worker with the new one.
-  if (changed) setAccounts(undefined);
+  if (changed) setConfig(undefined);
   setStatus(secret ? "Secret saved on this device." : "Secret removed from this device.", secret ? "ok" : undefined);
   void fetchAccounts();
 });
 el.secretClear.addEventListener("click", () => {
   saveSecret(null);
-  setAccounts(undefined);
+  setConfig(undefined);
   el.secret.value = "";
   setStatus("Secret removed from this device.");
 });
@@ -312,7 +325,7 @@ el.account.addEventListener("change", () => {
   void chooseAccount(account);
 });
 
-const FETCHING_RATES = "Fetching ECB EUR→CHF rates…";
+const FETCHING_RATES = "Fetching ECB exchange rates…";
 const CHOOSE_ACCOUNT = "Choose the YNAB account for this file.";
 
 /**
@@ -330,22 +343,26 @@ async function chooseAccount(account: AccountInfo | undefined, { quiet = false }
   };
   const result = withAccountCurrency(parsed, account?.currency);
   showAccounts(result.profile, account);
+  // Read once here: a configuration refreshed meanwhile prepares the file again.
+  const budget = budgetCurrency;
   try {
-    const range = eurDateRange(result.rows);
+    const range = budget ? foreignRange(result.rows, budget) : undefined;
     let rates: RateTable = {};
     let ratesError: string | undefined;
-    if (range) {
+    if (range && budget) {
       status(FETCHING_RATES);
       try {
         // Rates up to today: a later fixing proves that a missing weekday was a holiday.
-        rates = await fetchEurChfRates(range.from, todayIso());
+        rates = await fetchRates([...range.currencies, budget], range.from, todayIso());
       } catch (e) {
-        // Only the EUR rows depend on the rates: they are listed as skipped, the rest stays importable.
+        // Only the rows in another currency depend on the rates: they are listed as skipped,
+        // the rest stays importable.
         ratesError = e instanceof TypeError ? "ECB rates unavailable (network error)" : (e as Error).message;
       }
     }
     if (stale()) return;
-    current = { profile: result.profile, account, prepared: prepare(result, rates, ratesError) };
+    const prepared = prepare(result, { budgetCurrency: budget, rates, ratesError });
+    current = { profile: result.profile, account, currency: budget, prepared };
     renderReview();
     // Without accounts, the hint under the list says why.
     status(account || !accounts?.length ? "" : CHOOSE_ACCOUNT);
@@ -398,13 +415,15 @@ async function handleSharedFile(): Promise<void> {
 function renderReview(): void {
   if (!current) return;
   const { profile, account, prepared } = current;
+  const budget = prepared.unknownCurrency ? undefined : current.currency;
+  const formatAmount = (milli: number) => formatIn(milli, budget ?? "");
   const { transactions, skipped } = prepared;
   el.reviewTitle.textContent = `${profile} · ${transactions.length} transaction${transactions.length > 1 ? "s" : ""}`;
   const out = transactions.filter((t) => t.amount < 0).reduce((s, t) => s + t.amount, 0);
   const inflow = transactions.filter((t) => t.amount > 0).reduce((s, t) => s + t.amount, 0);
-  const currency = prepared.unknownCurrency ? "" : ` ${BUDGET_CURRENCY}`;
+  const currency = budget ? ` ${budget}` : "";
   el.reviewTotal.textContent = `Outflow ${formatAmount(-out)} · Inflow ${formatAmount(inflow)}${currency}`;
-  el.amountHeader.textContent = prepared.unknownCurrency ? "Amount" : BUDGET_CURRENCY;
+  el.amountHeader.textContent = budget ?? "Amount";
 
   el.rows.replaceChildren(
     ...transactions.map((t) => {
