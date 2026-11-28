@@ -6,11 +6,13 @@ import { parseCsv } from "../src/core/csv";
 import { parseBcv, splitLabel } from "../src/core/parsers/bcv";
 import { PROFILES } from "../src/core/catalogData";
 import {
+  currencyRoutes,
   detectProfiles,
   foreignRange,
   MAX_MEMO,
   parseExport,
   prepare,
+  routeTransactions,
   suggestAccount,
   truncate,
   withAccountCurrency,
@@ -336,5 +338,79 @@ describe("suggestAccount", () => {
 
   it("proposes nothing for a format no account is configured for", () => {
     expect(suggestAccount(accounts, "CH UBS Checking account")).toBeUndefined();
+  });
+});
+
+describe("split by currency", () => {
+  const account = (key: string, currency: string, formats: string[]) => ({ key, label: key, currency, formats });
+  const yuhChf = account("yuh-chf", "CHF", ["CH Yuh"]);
+  const yuhEur = account("yuh-eur", "EUR", ["CH Yuh"]);
+  const bcv = account("bcv", "CHF", ["CH BCV"]);
+  const bcvSavings = account("bcv-savings", "CHF", ["CH BCV"]);
+  const accounts = [bcv, bcvSavings, yuhEur, yuhChf];
+
+  // Business days 2026-11-06 → 12; the weekend falls back to Friday's fixing.
+  const rates: RateTable = Object.fromEntries(
+    ["2026-11-06", "2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12"].map((d) => [d, { CHF: 0.93, USD: 1.1 }]),
+  );
+  const prepared = prepare(withAccountCurrency(parseExport(yuhBytes, yuhProfile), "CHF"), {
+    budgetCurrency: "CHF",
+    rates,
+  });
+  const ids = (currencies: string[]) =>
+    prepared.transactions.filter((t) => currencies.includes(t.currency)).map((t) => t.import_id);
+
+  it("routes each currency to the format's account in that currency", () => {
+    const routes = currencyRoutes(accounts, "CH Yuh", yuhChf, "CHF")!;
+    expect([...routes.byCurrency].map(([c, a]) => [c, a.key])).toEqual([
+      ["EUR", "yuh-eur"],
+      ["CHF", "yuh-chf"],
+    ]);
+    expect(routes.fallback.key).toBe("yuh-chf");
+  });
+
+  it("does not split when the format's accounts share one currency, or the chosen account is not the format's", () => {
+    expect(currencyRoutes(accounts, "CH BCV", bcvSavings, "CHF")).toBeUndefined();
+    expect(currencyRoutes(accounts, "CH Yuh", bcv, "CHF")).toBeUndefined();
+    expect(currencyRoutes(accounts, "CH Yuh", undefined, "CHF")).toBeUndefined();
+  });
+
+  it("routes the same way whichever of the format's accounts is chosen, so YNAB can detect duplicates", () => {
+    const yuhChf2 = account("yuh-chf-2", "CHF", ["CH Yuh"]);
+    const list = [yuhChf, yuhEur, yuhChf2];
+    const keys = (chosen: typeof yuhChf) =>
+      routeTransactions(prepared.transactions, currencyRoutes(list, "CH Yuh", chosen, "CHF"), chosen).map((g) => [
+        g.account.key,
+        g.transactions.map((t) => t.import_id),
+      ]);
+    expect(keys(yuhEur)).toEqual(keys(yuhChf));
+    expect(keys(yuhChf2)).toEqual(keys(yuhChf));
+  });
+
+  it("sends EUR rows to the EUR account, and CHF and other currencies to the budget-currency account", () => {
+    const groups = routeTransactions(prepared.transactions, currencyRoutes(accounts, "CH Yuh", yuhEur, "CHF"), yuhEur);
+    expect(groups.map((g) => g.account.key)).toEqual(["yuh-eur", "yuh-chf"]);
+    const [eur, chf] = groups;
+    expect(eur!.transactions.map((t) => t.import_id)).toEqual(ids(["EUR"]));
+    expect(chf!.transactions.map((t) => t.import_id)).toEqual(ids(["CHF", "USD"]));
+    expect(ids(["USD"])).toHaveLength(1);
+    // Nothing lost or sent twice, and the routing currency is not sent.
+    const sent = groups.flatMap((g) => g.transactions);
+    expect(sent.map((t) => t.import_id).sort()).toEqual(prepared.transactions.map((t) => t.import_id).sort());
+    expect(sent.every((t) => !("currency" in t))).toBe(true);
+  });
+
+  it("falls back to the format's first account without one in the budget currency", () => {
+    const routes = currencyRoutes([yuhEur, account("yuh-gbp", "GBP", ["CH Yuh"])], "CH Yuh", yuhEur, "CHF");
+    expect(routes?.fallback.key).toBe("yuh-eur");
+  });
+
+  it("keeps the same import_ids whether the file is split or not", () => {
+    const whole = routeTransactions(prepared.transactions, undefined, yuhChf);
+    expect(whole).toHaveLength(1);
+    const split = routeTransactions(prepared.transactions, currencyRoutes(accounts, "CH Yuh", yuhChf, "CHF"), yuhChf);
+    expect(split.flatMap((g) => g.transactions).map((t) => t.import_id).sort()).toEqual(
+      whole[0]!.transactions.map((t) => t.import_id).sort(),
+    );
   });
 });

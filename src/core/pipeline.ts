@@ -4,7 +4,7 @@ import { convert, CURRENCY_CODE, type RateTable } from "./fx";
 import { assignImportIds } from "./importId";
 import { isBcvExport, parseBcv } from "./parsers/bcv";
 import { decodeText, parseWithProfile } from "./profile";
-import type { AccountInfo, ParsedRow, ParseResult, SkippedRow, Transaction } from "./types";
+import type { AccountInfo, ParsedRow, ParseResult, PreparedTransaction, SkippedRow, Transaction } from "./types";
 
 export interface ProfileMatch {
   profile: BankProfile;
@@ -65,6 +65,68 @@ export function suggestAccount(
   return accounts.find((a) => a.key === remembered) ?? accounts.find((a) => a.formats.includes(profileName));
 }
 
+/** Split by currency: the account of each currency, and the one for currencies without an account. */
+export interface CurrencyRoutes {
+  byCurrency: Map<string, AccountInfo>;
+  fallback: AccountInfo;
+}
+
+/**
+ * Split by currency: when the chosen account is configured for the format and the accounts
+ * configured for it have different currencies, rows go to the account of their original
+ * currency (e.g. Yuh's CHF rows to a CHF account, its EUR rows to an EUR account). Undefined
+ * when nothing is split: the whole file goes to the chosen account.
+ *
+ * The routes never depend on which of the format's accounts is chosen: YNAB only detects a
+ * duplicate import_id within one account, so a row sent once must always go to the same
+ * account. Each currency goes to the first account in `ACCOUNTS` order with that currency;
+ * other currencies go to the format's account in the budget currency, else its first account.
+ */
+export function currencyRoutes(
+  accounts: AccountInfo[],
+  profileName: string,
+  chosen: AccountInfo | undefined,
+  budgetCurrency: string | undefined,
+): CurrencyRoutes | undefined {
+  if (!chosen?.formats.includes(profileName)) return undefined;
+  const linked = accounts.filter((a) => a.formats.includes(profileName));
+  const byCurrency = new Map<string, AccountInfo>();
+  for (const account of linked) if (!byCurrency.has(account.currency)) byCurrency.set(account.currency, account);
+  if (byCurrency.size < 2) return undefined;
+  return { byCurrency, fallback: (budgetCurrency && byCurrency.get(budgetCurrency)) || linked[0]! };
+}
+
+/** Account a prepared transaction is sent to: by its currency when split, else the chosen one. */
+export function accountFor(
+  transaction: PreparedTransaction,
+  routes: CurrencyRoutes | undefined,
+  chosen: AccountInfo,
+): AccountInfo {
+  return routes ? (routes.byCurrency.get(transaction.currency) ?? routes.fallback) : chosen;
+}
+
+/**
+ * Groups prepared transactions by the account they are sent to, in `ACCOUNTS` order, without
+ * their routing currency. Groups without transactions are left out.
+ *
+ * Routing comes after `prepare`, which numbers the whole file, so splitting never changes an
+ * import_id. It does not prevent duplicates on its own: see `currencyRoutes`.
+ */
+export function routeTransactions(
+  transactions: PreparedTransaction[],
+  routes: CurrencyRoutes | undefined,
+  chosen: AccountInfo,
+): { account: AccountInfo; transactions: Transaction[] }[] {
+  const accounts = routes ? [...new Set(routes.byCurrency.values())] : [chosen];
+  const groups = accounts.map((account) => ({ account, transactions: [] as Transaction[] }));
+  for (const prepared of transactions) {
+    const { currency: _currency, ...transaction } = prepared;
+    const key = accountFor(prepared, routes, chosen).key;
+    groups.find((g) => g.account.key === key)!.transactions.push(transaction);
+  }
+  return groups.filter((g) => g.transactions.length > 0);
+}
+
 /**
  * Currencies to convert into the budget currency and the date range [from, to] of their
  * rows, so only the needed rates are fetched. Undefined when there is nothing to convert.
@@ -86,7 +148,7 @@ export function foreignRange(
 }
 
 export interface Prepared {
-  transactions: Transaction[];
+  transactions: PreparedTransaction[];
   /** Rows skipped by the parser or for lack of an exchange rate. */
   skipped: SkippedRow[];
   /**
@@ -129,7 +191,7 @@ export function prepare(result: ParseResult, { budgetCurrency, rates, ratesError
   const rows = assignImportIds(sorted, (row) =>
     row.currency === budgetCurrency || row.currency === "" ? "YNAB" : row.currency,
   );
-  const transactions: Transaction[] = [];
+  const transactions: PreparedTransaction[] = [];
   for (const row of rows) {
     const skip = (reason: string) =>
       skipped.push({ line: row.line ?? 0, reason, raw: `${row.date} | ${row.payee}${row.memo ? ` | ${row.memo}` : ""}` });
@@ -159,6 +221,7 @@ export function prepare(result: ParseResult, { budgetCurrency, rates, ratesError
       payee_name: truncate(row.payee, MAX_PAYEE),
       memo: memo === undefined ? undefined : truncate(memo, MAX_MEMO),
       import_id: row.import_id,
+      currency: row.currency,
     });
   }
   skipped.sort((a, b) => a.line - b.line);

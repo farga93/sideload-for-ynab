@@ -2,12 +2,16 @@ import { fetchRates, formatIn, todayIso, type RateTable } from "../core/fx";
 import type { BankProfile } from "../core/catalog";
 import { PROFILES } from "../core/catalogData";
 import {
+  accountFor,
+  currencyRoutes,
   detectProfiles,
   foreignRange,
   parseExport,
   prepare,
+  routeTransactions,
   suggestAccount,
   withAccountCurrency,
+  type CurrencyRoutes,
   type Prepared,
   type ProfileMatch,
 } from "../core/pipeline";
@@ -50,6 +54,7 @@ const el = {
   skipped: $<HTMLUListElement>("skipped"),
   send: $<HTMLButtonElement>("send"),
   amountHeader: $<HTMLTableCellElement>("amount-header"),
+  routeHeader: $<HTMLTableCellElement>("route-header"),
   cancel: $<HTMLButtonElement>("cancel"),
 };
 
@@ -57,8 +62,19 @@ const el = {
 let loaded: { name: string; bytes: Uint8Array } | undefined;
 /** The file read with the chosen format, kept so another account does not read it again. */
 let parsed: ParseResult | undefined;
-/** What the review screen shows: `parsed` prepared for the chosen account. */
-let current: { profile: string; account?: AccountInfo; currency?: string; prepared: Prepared } | undefined;
+/**
+ * What the review screen shows: `parsed` prepared for the chosen account. `routes` is set
+ * when the file is split by currency between the accounts of its format (`currencyRoutes`).
+ */
+let current:
+  | {
+      profile: string;
+      account?: AccountInfo;
+      routes?: CurrencyRoutes;
+      currency?: string;
+      prepared: Prepared;
+    }
+  | undefined;
 /** Configured accounts and budget currency; undefined until the app secret has given access to them. */
 let accounts: AccountInfo[] | undefined;
 let budgetCurrency: string | undefined;
@@ -362,7 +378,8 @@ async function chooseAccount(account: AccountInfo | undefined, { quiet = false }
     }
     if (stale()) return;
     const prepared = prepare(result, { budgetCurrency: budget, rates, ratesError });
-    current = { profile: result.profile, account, currency: budget, prepared };
+    const routes = currencyRoutes(accounts ?? [], result.profile, account, budget);
+    current = { profile: result.profile, account, routes, currency: budget, prepared };
     renderReview();
     // Without accounts, the hint under the list says why.
     status(account || !accounts?.length ? "" : CHOOSE_ACCOUNT);
@@ -414,7 +431,7 @@ async function handleSharedFile(): Promise<void> {
 
 function renderReview(): void {
   if (!current) return;
-  const { profile, account, prepared } = current;
+  const { profile, account, routes, prepared } = current;
   const budget = prepared.unknownCurrency ? undefined : current.currency;
   const formatAmount = (milli: number) => formatIn(milli, budget ?? "");
   const { transactions, skipped } = prepared;
@@ -424,6 +441,22 @@ function renderReview(): void {
   const currency = budget ? ` ${budget}` : "";
   el.reviewTotal.textContent = `Outflow ${formatAmount(-out)} · Inflow ${formatAmount(inflow)}${currency}`;
   el.amountHeader.textContent = budget ?? "Amount";
+  const groups = account ? routeTransactions(transactions, routes, account) : [];
+  // Only shown when this file really goes to several accounts.
+  const split = groups.length > 1;
+  el.routeHeader.hidden = !split;
+  if (split && account) {
+    // Which account each currency of the file goes to, e.g. "YUH CHF: 30 (CHF, USD) · YUH EUR: 5 (EUR)".
+    el.accountHint.textContent =
+      "Split by currency: " +
+      groups
+        .map(({ account: target }) => {
+          const sent = transactions.filter((t) => accountFor(t, routes, account).key === target.key);
+          const currencies = [...new Set(sent.map((t) => t.currency))].sort().join(", ");
+          return `${target.label}: ${sent.length} (${currencies})`;
+        })
+        .join(" · ");
+  }
 
   el.rows.replaceChildren(
     ...transactions.map((t) => {
@@ -437,7 +470,9 @@ function renderReview(): void {
         payee.append(memo);
       }
       const amount = cell(formatAmount(t.amount), `num ${t.amount < 0 ? "neg" : "pos"}`);
-      tr.append(date, payee, amount);
+      tr.append(date, payee);
+      if (split && account) tr.append(cell(accountFor(t, routes, account).label, "route"));
+      tr.append(amount);
       return tr;
     }),
   );
@@ -452,7 +487,8 @@ function renderReview(): void {
     }),
   );
 
-  el.send.textContent = account ? `Send to YNAB (${account.label})` : "Send to YNAB";
+  const labels = groups.length ? groups.map((g) => g.account.label) : account ? [account.label] : [];
+  el.send.textContent = labels.length ? `Send to YNAB (${labels.join(", ")})` : "Send to YNAB";
   el.send.disabled = transactions.length === 0 || !account || prepared.unknownCurrency;
   el.review.hidden = false;
   el.review.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -495,47 +531,57 @@ async function send(): Promise<void> {
     showSettings(true);
     return;
   }
-  const { account, prepared } = current;
-  const all = prepared.transactions;
-  const totals: ImportResponse = { created: 0, duplicates: 0 };
+  const { account, routes, prepared } = current;
+  const groups = routeTransactions(prepared.transactions, routes, account);
+  /** Result per account, in sending order: "YUH CHF: 30 created, 2 already present". */
+  const results: string[] = [];
+  const summary = () => results.join(" · ");
   sending = true;
   el.send.disabled = true;
   el.file.disabled = true;
   el.format.disabled = true;
   el.account.disabled = true;
   try {
-    // Batches are sent one after the other. If one fails, sending everything again is
-    // safe: the import_ids make YNAB skip the transactions already created.
-    for (let start = 0; start < all.length; start += MAX_BATCH) {
-      setStatus(all.length > MAX_BATCH ? `Sending to YNAB (${start} / ${all.length})…` : "Sending to YNAB…");
-      const body: ImportRequest = { account: account.key, transactions: all.slice(start, start + MAX_BATCH) };
-      const res = await fetch("/api/import", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = (await res.json().catch(() => ({}))) as Partial<ImportResponse> & { error?: string };
-      if (res.status === 401) {
-        setStatus("App secret rejected. Check it in the settings.", "error");
-        showSettings(true);
-        return;
+    // Accounts, then batches, are sent one after the other. If one fails, sending everything
+    // again is safe: the import_ids make YNAB skip the transactions already created.
+    for (const { account: target, transactions: all } of groups) {
+      const totals: ImportResponse = { created: 0, duplicates: 0 };
+      const to = groups.length > 1 ? ` (${target.label})` : "";
+      for (let start = 0; start < all.length; start += MAX_BATCH) {
+        setStatus(
+          all.length > MAX_BATCH ? `Sending to YNAB${to} (${start} / ${all.length})…` : `Sending to YNAB${to}…`,
+        );
+        const body: ImportRequest = { account: target.key, transactions: all.slice(start, start + MAX_BATCH) };
+        const res = await fetch("/api/import", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = (await res.json().catch(() => ({}))) as Partial<ImportResponse> & { error?: string };
+        if (res.status === 401) {
+          const done = results.length ? ` Already sent: ${summary()}.` : "";
+          setStatus(`App secret rejected${to}. Check it in the settings.${done}`, "error");
+          showSettings(true);
+          return;
+        }
+        if (!res.ok) {
+          if (start) results.push(`${target.label}: ${totals.created} created before the error`);
+          const done = results.length ? ` Already sent: ${summary()}. Sending again is safe.` : "";
+          throw new Error(`${data.error ?? `HTTP error ${res.status}`}${to}.${done}`);
+        }
+        totals.created += data.created ?? 0;
+        totals.duplicates += data.duplicates ?? 0;
       }
-      if (!res.ok) {
-        const done = start ? ` ${totals.created} created before the error; sending again is safe.` : "";
-        throw new Error(`${data.error ?? `HTTP error ${res.status}`}.${done}`);
-      }
-      totals.created += data.created ?? 0;
-      totals.duplicates += data.duplicates ?? 0;
+      results.push(
+        `${groups.length > 1 ? `${target.label}: ` : ""}${totals.created} transaction(s) created, ` +
+          `${totals.duplicates} already present`,
+      );
     }
     resetReview();
     loaded = undefined;
     el.formatBox.hidden = true;
     el.accountBox.hidden = true;
-    setStatus(
-      `${totals.created} transaction(s) created, ${totals.duplicates} already present. ` +
-        "Review and approve them in YNAB.",
-      "ok",
-    );
+    setStatus(`${summary()}. Review and approve them in YNAB.`, "ok");
   } catch (e) {
     setStatus(`Sending failed: ${(e as Error).message}`, "error");
   } finally {

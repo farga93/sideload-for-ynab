@@ -58,6 +58,12 @@ export interface Transaction {
   import_id: string;
 }
 
+/** Transaction prepared on the review screen, with the original currency of its row (for routing). */
+export interface PreparedTransaction extends Transaction {
+  /** Currency of the row in the file (after `withAccountCurrency`), before conversion. */
+  currency: string;
+}
+
 /** Maximum transactions per POST /api/import; the page splits larger imports. */
 export const MAX_BATCH = 500;
 

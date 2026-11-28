@@ -26,6 +26,7 @@ Sideload uses bank2ynab's catalog and adds what the others do not combine: it wo
 - **Bank formats from bank2ynab**: reads the delimited-text exports described in bank2ynab's catalog (a pinned copy in `catalog/`), in the browser. The payee and memo keep the bank's text.
 - **Format detection**: Yuh and BCV are recognized from the file's content; other banks from the file name, or chosen from the list.
 - **Your accounts**: you list the YNAB accounts to feed, each with its currency and the bank formats that usually go to it. The app proposes the account and remembers your last choice for each format, e.g. a BCV savings account next to the private one.
+- **Split by currency**: when a file holds several currencies and you configured an account per currency for its format, one send splits it: e.g. Yuh's CHF rows go to a *Yuh CHF* account and its EUR rows to a *Yuh EUR* account, so each YNAB account follows the movements of its currency in the bank's app. The review screen shows the account of every row. Currency exchanges made in the bank's app are still skipped (listed with the reason), so record them yourself between the two accounts.
 - **Yuh**: reads the CSV export from the Yuh app (Account → Documents) as is.
 - **BCV**: reads the "Liste des opérations" xlsx export from BCV e-banking.
 - **Currency conversion**: converts transactions in another currency than your YNAB budget's into it, at the official ECB rate of the transaction day, or of the previous business day for weekends and holidays. The original amount stays in the memo, e.g. `12.50 EUR @ 0.9312`, so a single-currency budget keeps a correct balance. Works for the about 30 currencies the ECB publishes (EUR, USD, GBP, CHF, JPY…), for the budget as for the transactions.
@@ -91,7 +92,7 @@ You need a YNAB account, a free Cloudflare account and Node.js 22 (`.nvmrc` is p
 
    - `key`: short identifier (lowercase letters, digits and `-`), sent by the page.
    - `label`: name shown in the app.
-   - `currency`: currency of the account, used for formats without a currency column. An account in another currency than the budget's is converted like any foreign transaction.
+   - `currency`: currency of the account, used for formats without a currency column. An account in another currency than the budget's is converted like any foreign transaction. When several accounts of a format have different currencies, each row goes to the first account of its currency in this list, and rows in a currency without an account go to the format's account in the budget currency; amounts are still converted into the budget currency. YNAB only detects duplicates within one account: if you add a currency account for a format you already imported, rows already sent to the other account are created again in the new one when an export overlaps those dates, so start with an export of new transactions only.
    - `formats`: names of the bank formats (as shown in the app's format list) that usually go to this account, so the app can propose it. Optional.
 
    To change an account later, run `npx wrangler secret put ACCOUNTS` again with the whole list.
@@ -110,7 +111,7 @@ To try it first without touching your real budget, point the IDs at a test plan 
 
 ## Usage
 
-- **Yuh (Android):** export the CSV from the Yuh app and share it to *Sideload*. Don't open or re-save the CSV first: spreadsheet apps change its structure.
+- **Yuh (Android):** export the CSV from the Yuh app and share it to *Sideload*. Don't open or re-save the CSV first: spreadsheet apps change its structure. With one Yuh account per currency in `ACCOUNTS`, a single send splits the export between them.
 - **BCV (PC):** download "Liste des opérations" as xlsx from e-banking, open the app in a desktop browser, and choose the file.
 - **Other banks:** choose the export file; if the format is not recognized from its name, pick it in the *Bank format* list.
 - Check the list, press *Send to YNAB*, then approve the transactions in YNAB.
