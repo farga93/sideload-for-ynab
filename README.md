@@ -4,9 +4,22 @@ Import bank exports into [YNAB](https://www.ynab.com) from your phone or compute
 
 YNAB's own file import only works in the web app and on iPad, and converting files by hand (cleaning them up, running a CSV converter, converting foreign-currency spending) is tedious. Sideload replaces those steps: the file is read in the browser, foreign currencies are converted at the ECB rate of the day, and the transactions arrive in YNAB ready to approve.
 
-Bank formats come from the [bank2ynab](https://github.com/bank2ynab/bank2ynab) catalog (over 100 formats from more than 20 countries), plus a few local formats that its catalog cannot describe yet (**Yuh** with its currency column, **BCV**'s xlsx export). Each bank file is sent to one of the YNAB accounts you configure.
+Bank formats come from the [bank2ynab](https://github.com/bank2ynab/bank2ynab) catalog (over 100 formats from more than 20 countries), plus a few local formats that its catalog cannot describe yet (**Yuh** with its currency column, **BCV**'s xlsx export). Each bank file is sent to one of the YNAB accounts you configure. See [FORMATS.md](FORMATS.md) for the list of formats.
 
 Sideload for YNAB is an independent project. It is not affiliated with, sponsored or endorsed by YNAB.
+
+## Why Sideload?
+
+Other ways to get bank transactions into YNAB, at the time of writing:
+
+| Option | What it does | Limits |
+| --- | --- | --- |
+| YNAB Direct Import | Links the bank account; transactions arrive by themselves. | The best option when your bank is supported, but many banks are not. |
+| YNAB File-Based Import | Imports a file (CSV, OFX, QFX, QIF) downloaded from the bank. | Web app and iPad only; amounts are imported as they are in the file. |
+| [ynab-csv](https://github.com/aniav/ynab-csv) | Converts a bank CSV into YNAB's CSV format in the browser, with your column mapping. | The converted file still goes through File-Based Import. |
+| [bank2ynab](https://github.com/bank2ynab/bank2ynab) | Converts exports of over 100 banks, and can send them through the YNAB API. | A Python command-line tool, run on a computer. |
+
+Sideload uses bank2ynab's catalog and adds what the others do not combine: it works from a phone (Android share menu) as from a computer, converts foreign currencies at the ECB rate, sends through the API without duplicates, and leaves out the rows that are not spending (currency exchanges, securities trades) when the format describes them. In return, you deploy it yourself on a free Cloudflare account.
 
 ## Features
 
@@ -127,10 +140,11 @@ ACCOUNTS='[{"key":"yuh","label":"Yuh","currency":"CHF","ynabAccountId":"...","fo
 | Path | Contents |
 | --- | --- |
 | `catalog/` | `bank2ynab.conf` (pinned copy of bank2ynab's catalog, MIT, source in `source.json`) and `local.conf` (Sideload's own formats and extension keys). |
+| `scripts/` | `update-catalog.mjs`, behind `npm run catalog:update`. |
 | `src/core/` | Pure logic, runs in the browser: catalog reader, format detection, profile engine, BCV parser, minimal xlsx reader, amounts in milliunits, ECB rates, `import_id`. |
 | `src/worker/` | Cloudflare Worker: app-secret check, batch validation, call to the YNAB API. |
 | `src/web/` | The PWA: page, styles, manifest with share target, service worker. |
-| `test/` | Unit tests and synthetic fixtures. |
+| `test/` | Unit tests and synthetic fixtures; `formats.test.ts` generates `FORMATS.md`. |
 
 ### Test data and privacy
 
@@ -138,7 +152,7 @@ Never commit real bank exports. Fixtures in `test/fixtures/` and `test/helpers/`
 
 ### Bank format catalog
 
-`npm run catalog:update` replaces `catalog/bank2ynab.conf` with the latest version from bank2ynab (or a given commit: `npm run catalog:update -- <sha>`) and records it in `catalog/source.json`. Review the diff and run the tests before committing. To add a bank, see [CONTRIBUTING.md](CONTRIBUTING.md).
+`npm run catalog:update` replaces `catalog/bank2ynab.conf` with the latest version from bank2ynab (or a given commit: `npm run catalog:update -- <sha>`) and records it in `catalog/source.json`. Review the diff and run the tests before committing. After an update (or a change to `src/core/catalog.ts`), regenerate the list of formats with `npx vitest run test/formats.test.ts -u` (`npm test` fails while [FORMATS.md](FORMATS.md) is out of date). To add a bank, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Limitations
 

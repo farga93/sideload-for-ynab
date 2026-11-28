@@ -14,9 +14,27 @@ Sideload reads the bank format catalog of [bank2ynab](https://github.com/bank2yn
    - `Sideload First Non-Empty`, to take the first non-empty of repeated columns (payee, else sender) instead of joining them;
    - `Sideload Parser`, for a file that is not delimited text, with a coded parser in `src/core/parsers/` (as for BCV's xlsx export).
 
-   When bank2ynab's format gains an equivalent of an extension key, propose the format there as well.
+   When bank2ynab's format gains an equivalent of an extension key, propose the format there as well. Yuh is an example: its plain format was proposed to bank2ynab ([pull request #532](https://github.com/bank2ynab/bank2ynab/pull/532)), while its currency columns and skip rules stay in `local.conf`.
 
-Check a format with your own export before proposing it: put the file in `private/` (git-ignored) and run `npm test`; `test/private.test.ts` reads it without printing any amount or label.
+[FORMATS.md](FORMATS.md) lists the formats Sideload reads. It is generated from the catalog: after changing `catalog/` or `src/core/catalog.ts`, run `npx vitest run test/formats.test.ts -u` (`npm test` fails while it is out of date).
+
+### Trying a format
+
+- **Without YNAB**: run `npm run dev` and choose your export in the page. Without a Worker, the page reads the file and shows the review list (dates, amounts, payees, skipped rows with their reason), but cannot send anything.
+- **Up to the import**: run `npm run worker:dev` with a `.dev.vars` file (see the README) that points to a test plan in YNAB, never your real budget.
+- **Your own exports**: put them in `private/` (git-ignored) and run `npm test`; `test/private.test.ts` reads them without printing any amount or label.
+
+### Tests for a local format
+
+A section in `catalog/local.conf` or a coded parser comes with a test on a **synthetic** file: a fixture in `test/fixtures/`, or a file built in memory like `test/helpers/bcvXlsx.ts` for xlsx. The test checks dates, amounts, payee and memo, skipped rows and `import_id`s; see the Yuh and BCV tests in `test/parsers.test.ts`.
+
+### Updating the bank2ynab catalog
+
+`npm run catalog:update` (or `npm run catalog:update -- <commit-sha>`), then review the diff of `catalog/bank2ynab.conf`, regenerate `FORMATS.md` and run `npm test`.
+
+## Reporting a format that does not work
+
+Open an issue with the *Bank format* template. Describe the file's structure, not its content: the header line, the delimiter, the date and amount formats, the encoding, and one example line **with invented values**. Never attach the export itself.
 
 ## Test data and privacy
 
