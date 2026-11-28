@@ -64,5 +64,5 @@ One Cloudflare Workers deployment serves the static PWA (Vite build of `src/web/
 
 ## Open points
 
-- Android share sheet: confirm the MIME type the Yuh app uses for its CSV matches `share_target.accept`.
+- Android share sheet: works for the Yuh CSV when the PWA is installed from Chrome (confirmed 2026-11-28); a PWA installed from Brave does not appear in the share menu.
 - Frankfurter advertises a v2 API; v1 still works.

@@ -33,7 +33,7 @@ Sideload uses bank2ynab's catalog and adds what the others do not combine: it wo
 - **No duplicates**: each transaction gets an `import_id` in YNAB's own format. Re-importing a file, or exports with overlapping dates, does not create duplicates.
 - **Review first**: the app shows every transaction before sending, and lists every row it leaves out (currency exchanges, securities trades, currencies without an ECB rate) with the reason.
 - **Review in YNAB**: transactions arrive unapproved and without a category. YNAB's own payee matching suggests the categories.
-- **Android share target**: once installed as a PWA, the app appears in the Android share menu.
+- **Android share target**: once installed from Chrome, the app appears in the Android share menu.
 
 ## How it works
 
@@ -105,7 +105,7 @@ You need a YNAB account, a free Cloudflare account and Node.js 22 (`.nvmrc` is p
    npm run deploy
    ```
 
-5. **Open the app** at the URL Wrangler prints, open *Settings* and enter the app secret. On Android, use *Install app* (or *Add to home screen*) in Chrome to enable sharing files to it.
+5. **Open the app** at the URL Wrangler prints, open *Settings* and enter the app secret. On Android, install it from **Chrome** with *Install app*, so that it appears in the share menu. Other browsers may install it without the share menu: with Brave, for example, the app works but cannot receive shared files.
 
 To try it first without touching your real budget, point the IDs at a test plan in YNAB.
 
