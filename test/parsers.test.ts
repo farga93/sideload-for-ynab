@@ -4,7 +4,16 @@ import { describe, expect, it } from "vitest";
 import { parseCsv } from "../src/core/csv";
 import { parseBcv, splitLabel } from "../src/core/parsers/bcv";
 import { PROFILES } from "../src/core/catalogData";
-import { detectProfiles, eurDateRange, MAX_MEMO, parseExport, prepare, truncate } from "../src/core/pipeline";
+import {
+  detectProfiles,
+  eurDateRange,
+  MAX_MEMO,
+  parseExport,
+  prepare,
+  suggestAccount,
+  truncate,
+  withAccountCurrency,
+} from "../src/core/pipeline";
 import { readFirstSheet } from "../src/core/xlsx";
 import { buildBcvXlsx, buildXlsx } from "./helpers/bcvXlsx";
 
@@ -41,7 +50,7 @@ describe("CH Yuh format", () => {
   const result = parseExport(yuhBytes, yuhProfile);
 
   it("reads every currency with RECIPIENT as payee and the activity name and locality as memo", () => {
-    expect(result).toMatchObject({ profile: "CH Yuh", account: "yuh" });
+    expect(result.profile).toBe("CH Yuh");
     expect(result.rows).toEqual([
       { date: "2026-11-06", amount: -6700, currency: "CHF", payee: "BOULANGERIEDUCOIN", memo: "Twint à BOULANGERIEDUCOIN", line: 2 },
       { date: "2026-11-06", amount: -1790, currency: "CHF", payee: "EPICERIEDUCOIN", memo: "Twint à EPICERIEDUCOIN", line: 3 },
@@ -95,15 +104,15 @@ describe("readFirstSheet", () => {
 describe("parseBcv", () => {
   const result = parseBcv(bcvBytes);
 
-  it("reads debits (negative) and credits oldest first, moving the PMT prefix to the memo", () => {
-    expect(result.account).toBe("bcv");
+  it("reads debits (negative) and credits oldest first, in the account's currency, moving the PMT prefix to the memo", () => {
+    expect(result.profile).toBe("CH BCV");
     expect(result.rows.map(({ line: _line, ...row }) => row)).toEqual([
-      { date: "2026-11-09", amount: 57550, currency: "CHF", payee: "Assurance Exemple", memo: undefined },
-      { date: "2026-11-10", amount: 8000000, currency: "CHF", payee: "EMPLOYEUR EXEMPLE SA", memo: undefined },
-      { date: "2026-11-10", amount: -5000, currency: "CHF", payee: "Service Cloud", memo: "E-commerce" },
-      { date: "2026-11-12", amount: -5000, currency: "CHF", payee: "LIBRAIRIE & CIE", memo: "Card" },
-      { date: "2026-11-13", amount: -16300, currency: "CHF", payee: "PARKING EXEMPLE", memo: "Twint" },
-      { date: "2026-11-13", amount: -154430, currency: "CHF", payee: "Caisse de pension Exe", memo: undefined },
+      { date: "2026-11-09", amount: 57550, currency: "", payee: "Assurance Exemple", memo: undefined },
+      { date: "2026-11-10", amount: 8000000, currency: "", payee: "EMPLOYEUR EXEMPLE SA", memo: undefined },
+      { date: "2026-11-10", amount: -5000, currency: "", payee: "Service Cloud", memo: "E-commerce" },
+      { date: "2026-11-12", amount: -5000, currency: "", payee: "LIBRAIRIE & CIE", memo: "Card" },
+      { date: "2026-11-13", amount: -16300, currency: "", payee: "PARKING EXEMPLE", memo: "Twint" },
+      { date: "2026-11-13", amount: -154430, currency: "", payee: "Caisse de pension Exe", memo: undefined },
     ]);
   });
 
@@ -188,12 +197,25 @@ describe("prepare", () => {
     expect(skipped.filter((s) => /No EUR→CHF rate/.test(s.reason))).toHaveLength(2);
   });
 
-  it("flags rows in an unknown currency (format not linked to an account) without converting them", () => {
+  it("flags rows in an unknown currency (no account chosen) without converting them", () => {
     const rows = [{ date: "2026-11-10", amount: -5000, currency: "", payee: "X" }];
     const prepared = prepare({ profile: "test", rows, skipped: [] }, {});
     expect(prepared.unknownCurrency).toBe(true);
     expect(prepared.transactions.map((t) => t.amount)).toEqual([-5000]);
     expect(prepare(parseExport(yuhBytes, yuhProfile), {}).unknownCurrency).toBe(false);
+    expect(prepare(parseBcv(bcvBytes), {}).unknownCurrency).toBe(true);
+    expect(prepare(withAccountCurrency(parseBcv(bcvBytes), "CHF"), {}).unknownCurrency).toBe(false);
+  });
+
+  it("gives the BCV rows of a CHF account the same import_ids as before accounts were configurable", () => {
+    const ids = prepare(withAccountCurrency(parseBcv(bcvBytes), "CHF"), {}).transactions.map((t) => t.import_id);
+    expect(ids.every((id) => id.startsWith("YNAB:"))).toBe(true);
+    expect(ids).toEqual(prepare(parseBcv(bcvBytes), {}).transactions.map((t) => t.import_id));
+  });
+
+  it("converts the rows of an EUR account, numbered in the EUR namespace", () => {
+    const { transactions } = prepare(withAccountCurrency(parseBcv(bcvBytes), "EUR"), { "2026-11-09": 0.93 });
+    expect(transactions[0]).toMatchObject({ amount: 53520, import_id: "EUR:57550:2026-11-09:1" });
   });
 
   it("still imports the CHF rows when the rates could not be fetched", () => {
@@ -203,7 +225,7 @@ describe("prepare", () => {
   });
 
   it("keeps CHF import_ids unchanged whether or not a same-day EUR row could be converted", () => {
-    const parsed = (rows: ParseResult["rows"]): ParseResult => ({ profile: "test", account: "yuh", rows, skipped: [] });
+    const parsed = (rows: ParseResult["rows"]): ParseResult => ({ profile: "test", rows, skipped: [] });
     const eur = { date: "2026-11-10", amount: -5380, currency: "EUR", payee: "EUR SHOP" };
     const chf = { date: "2026-11-10", amount: -5000, currency: "CHF", payee: "CHF SHOP" };
     const before = prepare(parsed([eur, chf]), {}); // rate not published yet: EUR row skipped
@@ -217,7 +239,7 @@ describe("prepare", () => {
 
   it("truncates long payees and memos to YNAB's limits, keeping the FX note", () => {
     const row = { date: "2026-11-09", amount: -1000, currency: "EUR", payee: "P".repeat(300), memo: "M".repeat(600) };
-    const [t] = prepare({ profile: "test", account: "yuh", rows: [row], skipped: [] }, { "2026-11-09": 0.93 }).transactions;
+    const [t] = prepare({ profile: "test", rows: [row], skipped: [] }, { "2026-11-09": 0.93 }).transactions;
     expect(t!.payee_name).toHaveLength(200);
     expect(t!.memo!.length).toBeLessThanOrEqual(MAX_MEMO);
     expect(t!.memo).toMatch(/· 1\.00 EUR @ 0\.9300$/);
@@ -228,5 +250,45 @@ describe("truncate", () => {
   it("does not split a character made of two UTF-16 units", () => {
     expect(truncate("ab\u{1F600}cd", 4)).toBe("ab\u2026");
     expect(truncate("abc", 3)).toBe("abc");
+  });
+});
+
+describe("withAccountCurrency", () => {
+  const result: ParseResult = {
+    profile: "test",
+    rows: [
+      { date: "2026-11-10", amount: -5000, currency: "", payee: "A" },
+      { date: "2026-11-10", amount: -5000, currency: "EUR", payee: "B" },
+    ],
+    skipped: [],
+  };
+
+  it("gives rows without a currency the account's, and keeps a currency read from the file", () => {
+    expect(withAccountCurrency(result, "CHF").rows.map((r) => r.currency)).toEqual(["CHF", "EUR"]);
+  });
+
+  it("leaves the rows as read without an account", () => {
+    expect(withAccountCurrency(result, undefined)).toBe(result);
+  });
+});
+
+describe("suggestAccount", () => {
+  const accounts = [
+    { key: "yuh", label: "Yuh", currency: "CHF", formats: ["CH Yuh"] },
+    { key: "bcv", label: "BCV private", currency: "CHF", formats: ["CH BCV"] },
+    { key: "bcv-savings", label: "BCV savings", currency: "CHF", formats: ["CH BCV"] },
+  ];
+
+  it("prefers the account last chosen for the format", () => {
+    expect(suggestAccount(accounts, "CH BCV", "bcv-savings")?.key).toBe("bcv-savings");
+  });
+
+  it("falls back to the first account configured for the format", () => {
+    expect(suggestAccount(accounts, "CH BCV")?.key).toBe("bcv");
+    expect(suggestAccount(accounts, "CH BCV", "removed-account")?.key).toBe("bcv");
+  });
+
+  it("proposes nothing for a format no account is configured for", () => {
+    expect(suggestAccount(accounts, "CH UBS Checking account")).toBeUndefined();
   });
 });

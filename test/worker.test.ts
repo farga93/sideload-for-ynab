@@ -1,12 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import { handleImport, validateRequest, type Env } from "../src/worker/handler";
+import { handleConfig, handleImport, parseAccounts, validateRequest, type Env } from "../src/worker/handler";
+
+const accounts = [
+  { key: "yuh", label: "Yuh", currency: "CHF", ynabAccountId: "acc-yuh", formats: ["CH Yuh"] },
+  { key: "bcv-savings", label: "BCV savings", currency: "CHF", ynabAccountId: "acc-savings", formats: ["CH BCV"] },
+];
 
 const env: Env = {
   YNAB_TOKEN: "ynab-token",
   APP_SECRET: "app-secret",
   YNAB_PLAN_ID: "plan-1",
-  YNAB_ACCOUNT_YUH: "acc-yuh",
-  YNAB_ACCOUNT_BCV: "",
+  ACCOUNTS: JSON.stringify(accounts),
   YNAB_API_BASE: "https://api.ynab.com/v1/plans",
 };
 
@@ -65,6 +69,23 @@ describe("handleImport", () => {
     const fetchFn = ynabOk(0, 0);
     const res = await handleImport(req({ account: "bcv", transactions: [tx] }), env, fetchFn as typeof fetch);
     expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/"bcv" is not configured/);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("sends to the YNAB account configured for the key", async () => {
+    const fetchFn = ynabOk(1, 0);
+    const res = await handleImport(req({ account: "bcv-savings", transactions: [tx] }), env, fetchFn as typeof fetch);
+    expect(res.status).toBe(200);
+    const sent = JSON.parse((fetchFn.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
+    expect(sent.transactions[0].account_id).toBe("acc-savings");
+  });
+
+  it("refuses to import while ACCOUNTS is invalid", async () => {
+    const fetchFn = ynabOk(0, 0);
+    const res = await handleImport(req({ account: "yuh", transactions: [tx] }), { ...env, ACCOUNTS: "" }, fetchFn as typeof fetch);
+    expect(res.status).toBe(500);
+    expect((await res.json()).error).toMatch(/ACCOUNTS is not set/);
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
@@ -102,7 +123,8 @@ describe("handleImport, unreadable YNAB reply", () => {
 
 describe("validateRequest", () => {
   it.each([
-    [{ account: "ubs", transactions: [tx] }, /account/],
+    [{ account: "Not A Key", transactions: [tx] }, /account/],
+    [{ account: 42, transactions: [tx] }, /account/],
     [{ account: "yuh", transactions: [] }, /No transactions/],
     [{ account: "yuh", transactions: [{ ...tx, amount: -45.5 }] }, /amount/],
     [{ account: "yuh", transactions: [{ ...tx, date: "02.11.2026" }] }, /date/],
@@ -120,5 +142,62 @@ describe("validateRequest", () => {
   it("keeps only the expected fields", () => {
     const result = validateRequest({ account: "yuh", transactions: [{ ...tx, account_id: "other", approved: true }] });
     expect(result).toEqual({ account: "yuh", transactions: [{ ...tx, memo: undefined }] });
+  });
+});
+
+describe("handleConfig", () => {
+  const get = (secret = "app-secret", method = "GET") =>
+    new Request("https://x/api/config", { method, headers: { Authorization: `Bearer ${secret}` } });
+
+  it("returns the accounts without their YNAB IDs", async () => {
+    const res = await handleConfig(get(), env);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const text = await res.text();
+    expect(text).not.toMatch(/acc-|ynabAccountId/);
+    expect(JSON.parse(text)).toEqual({
+      accounts: [
+        { key: "yuh", label: "Yuh", currency: "CHF", formats: ["CH Yuh"] },
+        { key: "bcv-savings", label: "BCV savings", currency: "CHF", formats: ["CH BCV"] },
+      ],
+    });
+  });
+
+  it("requires the app secret", async () => {
+    expect((await handleConfig(get("wrong"), env)).status).toBe(401);
+  });
+
+  it("only answers GET", async () => {
+    expect((await handleConfig(get("app-secret", "POST"), env)).status).toBe(405);
+  });
+
+  it("reports an invalid ACCOUNTS without repeating its content", async () => {
+    const res = await handleConfig(get(), { ...env, ACCOUNTS: '[{"key":"x","ynabAccountId":"secret-id"' });
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(text).toMatch(/ACCOUNTS is not valid JSON/);
+    expect(text).not.toMatch(/secret-id/);
+  });
+});
+
+describe("parseAccounts", () => {
+  const valid = accounts[0]!;
+  it.each([
+    [undefined, /not set/],
+    ["{}", /non-empty JSON array/],
+    ["[]", /non-empty JSON array/],
+    [JSON.stringify([{ ...valid, key: "Yuh" }]), /"key"/],
+    [JSON.stringify([valid, valid]), /duplicate key "yuh"/],
+    [JSON.stringify([{ ...valid, label: " " }]), /"label"/],
+    [JSON.stringify([{ ...valid, currency: "chf" }]), /"currency"/],
+    [JSON.stringify([{ ...valid, ynabAccountId: "" }]), /"ynabAccountId"/],
+    [JSON.stringify([{ ...valid, formats: "CH Yuh" }]), /"formats"/],
+  ])("rejects %s", (raw, message) => {
+    expect(parseAccounts(raw)).toMatch(message);
+  });
+
+  it("accepts an account without formats", () => {
+    const { formats: _formats, ...rest } = valid;
+    expect(parseAccounts(JSON.stringify([rest]))).toEqual([{ ...rest, formats: [] }]);
   });
 });

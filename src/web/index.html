@@ -38,7 +38,8 @@
         <h2>Choose an export</h2>
         <p class="hint">
           The export of your bank, as downloaded, without opening or re-saving it. Yuh and BCV are
-          recognized from the file; for other banks, choose the format from the bank2ynab catalog.
+          recognized from the file; for other banks, choose the format from the bank2ynab catalog,
+          then the YNAB account to send it to.
           On Android, you can also share the file straight to this app.
         </p>
         <label class="file">
@@ -49,6 +50,11 @@
           <label for="format">Bank format</label>
           <select id="format"></select>
           <p id="format-hint" class="hint"></p>
+        </div>
+        <div id="account-box" class="format" hidden>
+          <label for="account">YNAB account</label>
+          <select id="account"></select>
+          <p id="account-hint" class="hint"></p>
         </div>
       </section>
 

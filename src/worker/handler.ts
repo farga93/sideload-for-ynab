@@ -1,15 +1,44 @@
-import { MAX_BATCH, type AccountKey, type ImportRequest, type ImportResponse, type Transaction } from "../core/types";
+import {
+  ACCOUNT_KEY,
+  MAX_BATCH,
+  type AccountInfo,
+  type ConfigResponse,
+  type ImportRequest,
+  type ImportResponse,
+  type Transaction,
+} from "../core/types";
 
 export interface Env {
-  /** Secrets (wrangler secret put). */
+  /** Secrets (wrangler secret put), personal so kept out of the repository. */
   YNAB_TOKEN: string;
   APP_SECRET: string;
-  /** Variables (wrangler.jsonc). */
   YNAB_PLAN_ID: string;
-  YNAB_ACCOUNT_YUH: string;
-  YNAB_ACCOUNT_BCV: string;
-  /** E.g. https://api.ynab.com/v1/plans; configurable in case the API keeps /budgets. */
+  /** JSON array of accounts, see `parseAccounts`. */
+  ACCOUNTS: string;
+  /** Variable (wrangler.jsonc). E.g. https://api.ynab.com/v1/plans; configurable in case the API keeps /budgets. */
   YNAB_API_BASE: string;
+}
+
+/** A configured account: its public part plus the YNAB account it maps to. */
+export interface Account extends AccountInfo {
+  ynabAccountId: string;
+}
+
+/**
+ * GET /api/config: the configured accounts without their YNAB IDs, so the page can offer
+ * them. Behind the app secret like the import, since labels and formats are personal.
+ */
+export async function handleConfig(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
+  if (!(await secretMatches(request.headers.get("Authorization"), env.APP_SECRET))) {
+    return json({ error: "Invalid app secret" }, 401);
+  }
+  const accounts = parseAccounts(env.ACCOUNTS);
+  if (typeof accounts === "string") return json({ error: `Worker misconfigured: ACCOUNTS ${accounts}` }, 500);
+  const body: ConfigResponse = {
+    accounts: accounts.map(({ key, label, currency, formats }) => ({ key, label, currency, formats })),
+  };
+  return json(body, 200);
 }
 
 /**
@@ -28,6 +57,8 @@ export async function handleImport(
   if (!env.YNAB_TOKEN || !env.YNAB_PLAN_ID || !env.YNAB_API_BASE) {
     return json({ error: "Worker misconfigured: YNAB_TOKEN, YNAB_PLAN_ID or YNAB_API_BASE is not set" }, 500);
   }
+  const accounts = parseAccounts(env.ACCOUNTS);
+  if (typeof accounts === "string") return json({ error: `Worker misconfigured: ACCOUNTS ${accounts}` }, 500);
 
   let body: unknown;
   try {
@@ -38,7 +69,7 @@ export async function handleImport(
   const parsed = validateRequest(body);
   if (typeof parsed === "string") return json({ error: parsed }, 400);
 
-  const accountId = accountIdFor(parsed.account, env);
+  const accountId = accounts.find((a) => a.key === parsed.account)?.ynabAccountId;
   if (!accountId) return json({ error: `Account "${parsed.account}" is not configured` }, 400);
 
   const res = await fetchFn(`${env.YNAB_API_BASE}/${env.YNAB_PLAN_ID}/transactions`, {
@@ -86,7 +117,7 @@ export async function handleImport(
 /** Validates the exact shape of the batch; returns an error message or the typed request. */
 export function validateRequest(body: unknown): ImportRequest | string {
   if (!isObject(body)) return "Expected body: JSON object";
-  if (body.account !== "yuh" && body.account !== "bcv") return "Invalid account field";
+  if (typeof body.account !== "string" || !ACCOUNT_KEY.test(body.account)) return "Invalid account field";
   if (!Array.isArray(body.transactions) || body.transactions.length === 0) {
     return "No transactions to import";
   }
@@ -111,9 +142,45 @@ export function validateRequest(body: unknown): ImportRequest | string {
   return { account: body.account, transactions };
 }
 
-function accountIdFor(account: AccountKey, env: Env): string | undefined {
-  const id = account === "yuh" ? env.YNAB_ACCOUNT_YUH : env.YNAB_ACCOUNT_BCV;
-  return id ? id : undefined;
+/**
+ * Reads the ACCOUNTS secret, a JSON array such as
+ * `[{"key":"bcv-savings","label":"BCV savings","currency":"CHF","ynabAccountId":"…","formats":["CH BCV"]}]`.
+ * Returns the accounts, or what is wrong. The message never repeats the value, which
+ * holds YNAB account IDs.
+ */
+export function parseAccounts(raw: string | undefined): Account[] | string {
+  if (!raw) return "is not set";
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return "is not valid JSON";
+  }
+  if (!Array.isArray(value) || value.length === 0) return "must be a non-empty JSON array";
+  const accounts: Account[] = [];
+  for (const [i, a] of value.entries()) {
+    const where = `entry ${i + 1}`;
+    if (!isObject(a)) return `${where}: expected an object`;
+    if (typeof a.key !== "string" || !ACCOUNT_KEY.test(a.key)) return `${where}: "key" must match ${ACCOUNT_KEY.source}`;
+    if (accounts.some((x) => x.key === a.key)) return `${where}: duplicate key "${a.key}"`;
+    if (typeof a.label !== "string" || !a.label.trim() || a.label.length > 100) return `${where}: invalid "label"`;
+    if (typeof a.currency !== "string" || !/^[A-Z]{3}$/.test(a.currency)) {
+      return `${where}: "currency" must be an ISO 4217 code such as "CHF"`;
+    }
+    if (typeof a.ynabAccountId !== "string" || !a.ynabAccountId.trim()) return `${where}: missing "ynabAccountId"`;
+    const formats = a.formats ?? [];
+    if (!Array.isArray(formats) || !formats.every((f) => typeof f === "string")) {
+      return `${where}: "formats" must be a list of format names`;
+    }
+    accounts.push({
+      key: a.key,
+      label: a.label.trim(),
+      currency: a.currency,
+      ynabAccountId: a.ynabAccountId.trim(),
+      formats: formats as string[],
+    });
+  }
+  return accounts;
 }
 
 /** Constant-time comparison of the Bearer token (through SHA-256 digests). */

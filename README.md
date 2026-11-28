@@ -4,7 +4,7 @@ Import bank exports into [YNAB](https://www.ynab.com) from your phone or compute
 
 YNAB's own file import only works in the web app and on iPad, and converting files by hand (cleaning them up, running a CSV converter, converting foreign-currency spending) is tedious. Sideload replaces those steps: the file is read in the browser, foreign currencies are converted at the ECB rate of the day, and the transactions arrive in YNAB ready to approve.
 
-Bank formats come from the [bank2ynab](https://github.com/bank2ynab/bank2ynab) catalog (over 100 formats from more than 20 countries), plus a few local formats that its catalog cannot describe yet (**Yuh** with its currency column, **BCV**'s xlsx export). For now, only Yuh and BCV can be sent to YNAB: the other formats can be read and reviewed, and sending them needs configurable accounts, which are coming next.
+Bank formats come from the [bank2ynab](https://github.com/bank2ynab/bank2ynab) catalog (over 100 formats from more than 20 countries), plus a few local formats that its catalog cannot describe yet (**Yuh** with its currency column, **BCV**'s xlsx export). Each bank file is sent to one of the YNAB accounts you configure.
 
 Sideload for YNAB is an independent project. It is not affiliated with, sponsored or endorsed by YNAB.
 
@@ -12,6 +12,7 @@ Sideload for YNAB is an independent project. It is not affiliated with, sponsore
 
 - **Bank formats from bank2ynab**: reads the delimited-text exports described in bank2ynab's catalog (a pinned copy in `catalog/`), in the browser. The payee and memo keep the bank's text.
 - **Format detection**: Yuh and BCV are recognized from the file's content; other banks from the file name, or chosen from the list.
+- **Your accounts**: you list the YNAB accounts to feed, each with its currency and the bank formats that usually go to it. The app proposes the account and remembers your last choice for each format, e.g. a BCV savings account next to the private one.
 - **Yuh**: reads the CSV export from the Yuh app (Account → Documents) as is.
 - **BCV**: reads the "Liste des opérations" xlsx export from BCV e-banking.
 - **EUR → CHF**: converts EUR transactions at the official ECB rate of the transaction day, or of the previous business day for weekends and holidays. The original amount stays in the memo, e.g. `12.50 EUR @ 0.9312`, so a single-currency CHF budget keeps a correct balance.
@@ -27,7 +28,7 @@ Phone or PC (browser)                           Cloudflare Worker            YNA
 ┌──────────────────────────────────┐           ┌──────────────────┐
 │ bank file → detect format → parse│  JSON     │ POST /api/import │  POST
 │ → EUR→CHF (ECB rates) → review   │ ────────► │ check secret     │ ──────► transactions
-│ → send                           │           │ validate batch   │
+│ → choose account → send          │           │ validate batch   │
 └──────────────────────────────────┘           │ add YNAB token   │
                                                └──────────────────┘
 ```
@@ -36,7 +37,7 @@ A single Cloudflare Workers deployment serves both the static web app and a smal
 
 - **The bank file stays on your device.** Parsing and currency conversion run in the browser. Only the normalized list of transactions is sent. One exception: if you share a file to the app while its service worker is not active (the very first share right after installing, or after the browser cleared the site's storage), Android uploads the file to the Worker, which discards it unread and asks you to pick it again. The app asks the browser for persistent storage to make this rare.
 - **The YNAB token never reaches the browser.** It is a Cloudflare secret. The page authenticates to the Worker with a separate app secret.
-- **The Worker is deliberately narrow.** It can only create transactions in the two configured accounts. It never reads from YNAB, and it does not log or store request content.
+- **The Worker is deliberately narrow.** It can only create transactions in the accounts you configured, and the page only learns their names, never their YNAB IDs. It never reads from YNAB, and it does not log or store request content.
 - **Exchange rates** come from the public [Frankfurter](https://frankfurter.dev) API (ECB reference rates). Only dates are sent.
 
 Cloudflare is a trusted third party in this design: the normalized transactions pass through the Worker. If that is not acceptable for you, this project is not a good fit as is.
@@ -54,13 +55,32 @@ You need a YNAB account, a free Cloudflare account and Node.js 22 (`.nvmrc` is p
 
 2. **Collect the YNAB IDs.** Create a personal access token in YNAB under *Account settings → Developer settings*. Open each target account in the YNAB web app: the URL looks like `https://app.ynab.com/<plan_id>/accounts/<account_id>`.
 
-3. **Configure the Worker.** Put the plan and account IDs in the `vars` section of `wrangler.jsonc` (`YNAB_PLAN_ID`, `YNAB_ACCOUNT_YUH`, `YNAB_ACCOUNT_BCV`), and the URL of the public repository of the code you deploy in `SOURCE_URL` (see [License](#license)). Then set the two secrets; choose a long random string for `APP_SECRET`:
+3. **Configure the Worker.** Put the URL of the public repository of the code you deploy in `SOURCE_URL` in `wrangler.jsonc` (see [License](#license)). Your personal settings are Cloudflare secrets, so they never end up in a file of the repository. Choose a long random string for `APP_SECRET`:
 
    ```sh
    npx wrangler login
    npx wrangler secret put YNAB_TOKEN
    npx wrangler secret put APP_SECRET
+   npx wrangler secret put YNAB_PLAN_ID
+   npx wrangler secret put ACCOUNTS
    ```
+
+   `ACCOUNTS` is a JSON list, typed on one line, of the YNAB accounts to feed:
+
+   ```json
+   [{"key":"yuh","label":"Yuh","currency":"CHF","ynabAccountId":"<account_id>","formats":["CH Yuh"]},
+    {"key":"bcv","label":"BCV private","currency":"CHF","ynabAccountId":"<account_id>","formats":["CH BCV"]},
+    {"key":"bcv-savings","label":"BCV savings","currency":"CHF","ynabAccountId":"<account_id>","formats":["CH BCV"]}]
+   ```
+
+   - `key`: short identifier (lowercase letters, digits and `-`), sent by the page.
+   - `label`: name shown in the app.
+   - `currency`: currency of the account, used for formats without a currency column. EUR accounts are converted to CHF; other currencies are not supported yet.
+   - `formats`: names of the bank formats (as shown in the app's format list) that usually go to this account, so the app can propose it. Optional.
+
+   To change an account later, run `npx wrangler secret put ACCOUNTS` again with the whole list.
+
+   **Upgrading a Worker deployed before configurable accounts** (with `YNAB_PLAN_ID`, `YNAB_ACCOUNT_YUH` and `YNAB_ACCOUNT_BCV` in `wrangler.jsonc`): a secret cannot take the name of a variable that is still deployed, so run `npm run deploy` first, which removes those variables, then put the `YNAB_PLAN_ID` and `ACCOUNTS` secrets. In between, imports fail with "ACCOUNTS is not set" and nothing is sent.
 
 4. **Deploy**
 
@@ -95,8 +115,7 @@ npm run worker:dev     # build + local Worker with API on http://127.0.0.1:8787
 YNAB_TOKEN="..."
 APP_SECRET="local-test-secret"
 YNAB_PLAN_ID="..."
-YNAB_ACCOUNT_YUH="..."
-YNAB_ACCOUNT_BCV="..."
+ACCOUNTS='[{"key":"yuh","label":"Yuh","currency":"CHF","ynabAccountId":"...","formats":["CH Yuh"]}]'
 ```
 
 ### Project layout

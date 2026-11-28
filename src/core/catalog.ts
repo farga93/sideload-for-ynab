@@ -1,10 +1,8 @@
 import { compileDateFormat } from "./dates";
 import { iniGet, parseIni, type IniFile, type IniSection } from "./ini";
-import type { AccountKey } from "./types";
 
 /** Formats with a coded parser instead of a column description (`Sideload Parser` key). */
 const PARSERS = new Set(["bcv"]);
-const ACCOUNTS = new Set<AccountKey>(["yuh", "bcv"]);
 
 /** Row filter from the `Skip Rows Where` extension key: all conditions must match. */
 export interface SkipRule {
@@ -36,7 +34,6 @@ export interface BankProfile {
   encoding: string;
   // Sideload extensions, only in catalog/local.conf.
   parser?: "bcv";
-  account?: AccountKey;
   /** Recognizes the file from its first line, whatever its name. */
   detectHeader?: RegExp;
   /** Roles whose repeated columns take the first non-empty cell instead of being joined. */
@@ -78,7 +75,6 @@ function toProfile(file: IniFile, name: string, section: IniSection, origin: Ban
   const flags = get("Inflow or Outflow Indicator").split(",").map((f) => f.trim());
   const factor = Number(get("Currency Conversion Factor") || "1");
   const parser = get("Sideload Parser") || undefined;
-  const account = (get("Sideload Account") || undefined) as AccountKey | undefined;
   const profile: BankProfile = {
     name,
     origin,
@@ -95,7 +91,6 @@ function toProfile(file: IniFile, name: string, section: IniSection, origin: Ban
     conversionFactor: factor,
     encoding: get("Encoding"),
     parser: parser as BankProfile["parser"],
-    account,
     firstNonEmpty: get("Sideload First Non-Empty")
       .split(",")
       .map((r) => r.trim())
@@ -106,7 +101,6 @@ function toProfile(file: IniFile, name: string, section: IniSection, origin: Ban
   const plugin = get("Plugin");
   if (plugin) problems.push(`needs the bank2ynab plugin "${plugin}"`);
   if (parser && !PARSERS.has(parser)) problems.push(`unknown parser "${parser}"`);
-  if (account && !ACCOUNTS.has(account)) problems.push(`unknown account "${account}"`);
   if (!Number.isFinite(factor) || factor <= 0) problems.push('invalid "Currency Conversion Factor"');
   if (!parser) {
     if (!columns.includes("Date")) problems.push("no Date column");

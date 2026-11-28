@@ -1,4 +1,4 @@
-import { handleImport, type Env } from "./handler";
+import { handleConfig, handleImport, type Env } from "./handler";
 
 type WorkerEnv = Env & {
   ASSETS: Fetcher;
@@ -10,6 +10,7 @@ export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/api/import") return handleImport(request, env);
+    if (url.pathname === "/api/config") return handleConfig(request, env);
     // Android share received while no service worker is active (first share before it
     // installed, or storage evicted by the browser): the upload has already reached
     // Cloudflare at this point. The body is never read, logged or stored; the page then

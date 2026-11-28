@@ -4,9 +4,9 @@ import { convertEurToChf, type RateTable } from "./fx";
 import { assignImportIds } from "./importId";
 import { isBcvExport, parseBcv } from "./parsers/bcv";
 import { decodeText, parseWithProfile } from "./profile";
-import type { ParsedRow, ParseResult, SkippedRow, Transaction } from "./types";
+import type { AccountInfo, ParsedRow, ParseResult, SkippedRow, Transaction } from "./types";
 
-/** Currency of the YNAB budget, and of rows whose format has no Currency column. */
+/** Currency of the YNAB budget. */
 export const BUDGET_CURRENCY = "CHF";
 
 export interface ProfileMatch {
@@ -37,13 +37,35 @@ export function detectProfiles(profiles: BankProfile[], filename: string, bytes:
   ];
 }
 
-/** Reads a bank export with the given format. */
+/**
+ * Reads a bank export with the given format. Rows without a currency in the file keep
+ * currency "" (the account's currency): see `withAccountCurrency`.
+ */
 export function parseExport(bytes: Uint8Array, profile: BankProfile): ParseResult {
   if (profile.unsupported) throw new Error(`The "${profile.name}" format is not supported: ${profile.unsupported}`);
-  if (profile.parser === "bcv") return { ...parseBcv(bytes), profile: profile.name, account: profile.account };
-  // Without a Currency column, rows are in the account's currency. Only formats linked to an
-  // account have a known one for now; the others keep "" (shown as the file's currency).
-  return parseWithProfile(bytes, profile, { currency: profile.account ? BUDGET_CURRENCY : "" });
+  if (profile.parser === "bcv") return { ...parseBcv(bytes), profile: profile.name };
+  return parseWithProfile(bytes, profile, { currency: "" });
+}
+
+/**
+ * Gives rows without a currency in the file the currency of the chosen account. Without
+ * an account, they keep "" and `prepare` flags them as `unknownCurrency` (not sendable).
+ */
+export function withAccountCurrency(result: ParseResult, currency: string | undefined): ParseResult {
+  if (!currency) return result;
+  return { ...result, rows: result.rows.map((r) => (r.currency ? r : { ...r, currency })) };
+}
+
+/**
+ * Account proposed for a format: the one last chosen for it on this device if it still
+ * exists, else the first account configured for the format, else none.
+ */
+export function suggestAccount(
+  accounts: AccountInfo[],
+  profileName: string,
+  remembered?: string,
+): AccountInfo | undefined {
+  return accounts.find((a) => a.key === remembered) ?? accounts.find((a) => a.formats.includes(profileName));
 }
 
 /** Date range [min, max] of the EUR rows, so only the needed rates are fetched. */
@@ -56,7 +78,7 @@ export interface Prepared {
   transactions: Transaction[];
   /** Rows skipped by the parser or for lack of an exchange rate. */
   skipped: SkippedRow[];
-  /** Some amounts are in the file's currency, unknown to the app: shown as is, not sendable. */
+  /** Some amounts have no known currency (no account chosen yet): shown as is, not sendable. */
   unknownCurrency: boolean;
 }
 
@@ -78,7 +100,9 @@ export const MAX_MEMO = 500;
 export function prepare(result: ParseResult, rates: RateTable, ratesError?: string): Prepared {
   const skipped = [...result.skipped];
   const sorted = [...result.rows].sort((a, b) => a.date.localeCompare(b.date));
-  const rows = assignImportIds(sorted, (row) => (row.currency === "CHF" || row.currency === "" ? "YNAB" : row.currency));
+  const rows = assignImportIds(sorted, (row) =>
+    row.currency === BUDGET_CURRENCY || row.currency === "" ? "YNAB" : row.currency,
+  );
   const transactions: Transaction[] = [];
   for (const row of rows) {
     const skip = (reason: string) =>
@@ -98,7 +122,7 @@ export function prepare(result: ParseResult, rates: RateTable, ratesError?: stri
         skip((e as Error).message);
         continue;
       }
-    } else if (row.currency !== "CHF" && row.currency !== "") {
+    } else if (row.currency !== BUDGET_CURRENCY && row.currency !== "") {
       skip(`Unsupported currency: ${row.currency}`);
       continue;
     }

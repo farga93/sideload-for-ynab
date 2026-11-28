@@ -7,7 +7,7 @@ const HEADER = ["Date d'exécution", "Opérations", "Débit", "Crédit"];
 const METHODS: Record<string, string> = { TWINT: "Twint", CARTE: "Card", "E-COM": "E-commerce" };
 
 /**
- * Parses the BCV e-banking "Liste des opérations" xlsx export: CHF account,
+ * Parses the BCV e-banking "Liste des opérations" xlsx export:
  * DD.MM.YYYY dates as text, debit and credit as positive numbers in two columns.
  * The bank truncates labels; the "PMT TWINT" etc. prefix moves to the memo.
  *
@@ -16,6 +16,7 @@ const METHODS: Record<string, string> = { TWINT: "Twint", CARTE: "Card", "E-COM"
  * export adds newer operations on that day.
  */
 export function parseBcv(data: Uint8Array): ParseResult {
+  // The export has no currency column: rows take the currency of the chosen account.
   const sheet = readFirstSheet(data);
   const headerIndex = findHeader(sheet);
   if (headerIndex === -1) {
@@ -48,13 +49,13 @@ export function parseBcv(data: Uint8Array): ParseResult {
         skip("Missing label");
         continue;
       }
-      rows.push({ date, amount: debit ? -amount : amount, currency: "CHF", payee, memo: method, line: row });
+      rows.push({ date, amount: debit ? -amount : amount, currency: "", payee, memo: method, line: row });
     } catch (e) {
       skip((e as Error).message);
     }
   }
   skipped.sort((a, b) => a.line - b.line);
-  return { profile: "CH BCV", account: "bcv", rows, skipped };
+  return { profile: "CH BCV", rows, skipped };
 }
 
 /** True when the xlsx file is a BCV "Liste des opérations" export. */

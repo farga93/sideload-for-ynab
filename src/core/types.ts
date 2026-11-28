@@ -1,5 +1,24 @@
-/** YNAB accounts fed by the tool. The Worker maps each key to an account_id. */
-export type AccountKey = "yuh" | "bcv";
+/** Key of a YNAB account configured in the Worker (`ACCOUNTS`), e.g. "bcv-savings". */
+export type AccountKey = string;
+
+/** Allowed account keys: short, URL- and log-safe. */
+export const ACCOUNT_KEY = /^[a-z0-9-]{1,32}$/;
+
+/** Public part of a configured account, sent to the page by GET /api/config. */
+export interface AccountInfo {
+  key: AccountKey;
+  /** Name shown in the page, e.g. "BCV savings". */
+  label: string;
+  /** ISO 4217 code: currency of rows whose format has no Currency column. */
+  currency: string;
+  /** Bank formats (catalog section names) that feed this account, to suggest it. */
+  formats: string[];
+}
+
+/** Body of GET /api/config. */
+export interface ConfigResponse {
+  accounts: AccountInfo[];
+}
 
 /** Row read from a bank export, before currency conversion. */
 export interface ParsedRow {
@@ -24,8 +43,6 @@ export interface SkippedRow {
 export interface ParseResult {
   /** Name of the bank format (catalog section) used to read the file. */
   profile: string;
-  /** Target YNAB account, when the format is linked to one. */
-  account?: AccountKey;
   rows: ParsedRow[];
   skipped: SkippedRow[];
 }

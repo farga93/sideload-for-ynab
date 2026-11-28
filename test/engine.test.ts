@@ -98,7 +98,7 @@ describe("catalog", () => {
     const unsupported = PROFILES.filter((p) => p.unsupported);
     expect(unsupported.length).toBeLessThan(15);
     for (const p of unsupported) expect(p.unsupported).toMatch(/\w/);
-    expect(PROFILES.find((p) => p.name === "CH Yuh")).toMatchObject({ origin: "local", account: "yuh" });
+    expect(PROFILES.find((p) => p.name === "CH Yuh")).toMatchObject({ origin: "local" });
     expect(PROFILES.find((p) => p.name === "CH UBS Checking account")).toMatchObject({ origin: "bank2ynab" });
     expect(PROFILES.find((p) => p.name === "SG UOB Credit Card")?.unsupported).toMatch(/plugin "xls_converter"/);
   });
@@ -210,7 +210,7 @@ describe("parseWithProfile", () => {
     ]);
   });
 
-  it("keeps an unknown currency when the format has no Currency column and no account", () => {
+  it("leaves the currency empty (the account's) when the format has no Currency column", () => {
     const p = profile("Header Rows = 0\nInput Columns = Date,Payee,Inflow\nDate Format = %Y-%m-%d");
     const rows = parseWithProfile(encode("2026-11-13,A,-5.00"), p, { currency: "" }).rows;
     expect(rows[0]?.currency).toBe("");

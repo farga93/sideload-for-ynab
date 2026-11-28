@@ -6,8 +6,8 @@ import type { ParsedRow, ParseResult, SkippedRow } from "./types";
 
 export interface ProfileOptions {
   /**
-   * Currency of rows when the format has no Currency column: the account's currency.
-   * Empty when unknown (format not linked to an account): rows then keep currency "".
+   * Currency of rows whose Currency cell is missing or empty. "" (the default use) means
+   * "the account's currency", filled in later by `withAccountCurrency`.
    */
   currency: string;
 }
@@ -128,7 +128,7 @@ export function parseWithProfile(bytes: Uint8Array, profile: BankProfile, option
     }
   }
   if (rows.length > 1 && rows[0]!.date > rows[rows.length - 1]!.date) rows.reverse();
-  return { profile: profile.name, account: profile.account, rows, skipped };
+  return { profile: profile.name, rows, skipped };
 }
 
 function resolveSkipRules(rules: SkipRule[], header: string[]) {
