@@ -1,6 +1,6 @@
-// Service worker: receives the file shared from another Android app (Web Share Target),
-// stores it in a local cache, then opens the page that processes it. The file never leaves
-// the device; the page deletes it from the cache as soon as it has read it.
+// Service worker: receives the files shared from another Android app (Web Share Target),
+// stores them in a local cache, then opens the page that processes them. The files never
+// leave the device; the page deletes them from the cache as soon as it has read them.
 const SHARE_CACHE = "share";
 
 self.addEventListener("install", () => self.skipWaiting());
@@ -13,11 +13,13 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     (async () => {
       const form = await event.request.formData();
-      const file = form.get("file");
+      const files = form.getAll("file").filter((f) => f instanceof File);
+      // Files of an earlier share that was never opened are replaced.
+      await caches.delete(SHARE_CACHE);
       const cache = await caches.open(SHARE_CACHE);
-      if (file instanceof File) {
+      for (const [i, file] of files.entries()) {
         await cache.put(
-          "/shared-file",
+          `/shared-file/${i}`,
           new Response(file, { headers: { "X-Filename": encodeURIComponent(file.name) } }),
         );
       }

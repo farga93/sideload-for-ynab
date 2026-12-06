@@ -2,7 +2,7 @@ import { compileDateFormat } from "./dates";
 import { iniGet, parseIni, type IniFile, type IniSection } from "./ini";
 
 /** Formats with a coded parser instead of a column description (`Sideload Parser` key). */
-const PARSERS = new Set(["bcv"]);
+const PARSERS = new Set(["bcv", "camt053"]);
 
 /** Row filter from the `Skip Rows Where` extension key: all conditions must match. */
 export interface SkipRule {
@@ -33,7 +33,7 @@ export interface BankProfile {
   conversionFactor: number;
   encoding: string;
   // Sideload extensions, only in catalog/local.conf.
-  parser?: "bcv";
+  parser?: "bcv" | "camt053";
   /** Recognizes the file from its first line, whatever its name. */
   detectHeader?: RegExp;
   /** Roles whose repeated columns take the first non-empty cell instead of being joined. */

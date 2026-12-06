@@ -7,7 +7,8 @@ Thanks for helping more banks reach YNAB. The most useful contribution is a bank
 Sideload reads the bank format catalog of [bank2ynab](https://github.com/bank2ynab/bank2ynab). A format added there helps every bank2ynab user too, so it goes there first.
 
 1. **Delimited text (CSV, TSV, …) that bank2ynab's format can describe**: add a section to [`bank2ynab/data/bank2ynab.conf`](https://github.com/bank2ynab/bank2ynab/blob/develop/bank2ynab/data/bank2ynab.conf) in a pull request to bank2ynab (see their contributing guide). Once it is merged, run `npm run catalog:update` here and open a pull request with the updated catalog.
-2. **Anything else**: add a section to [`catalog/local.conf`](catalog/local.conf). It uses the same format, plus extension keys documented at the top of the file:
+2. **camt.053 statements** (ISO 20022) need nothing per bank: the `ISO camt.053` format reads them for any bank. Check yours with the steps below, and open an issue if something is read wrongly.
+3. **Anything else**: add a section to [`catalog/local.conf`](catalog/local.conf). It uses the same format, plus extension keys documented at the top of the file:
    - a `Currency` column, for exports with several currencies (converted to the budget's currency at the ECB rate);
    - `Skip Rows Where` rules, for rows that must not become transactions (currency exchanges, securities trades);
    - `Sideload Detect Header`, to recognize the file from its first line;

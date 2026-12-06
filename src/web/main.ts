@@ -5,30 +5,29 @@ import {
   accountFor,
   currencyRoutes,
   detectProfiles,
+  expandFiles,
   foreignRange,
   parseExport,
   prepare,
+  readStatements,
   routeTransactions,
   suggestAccount,
   withAccountCurrency,
   type CurrencyRoutes,
+  type InputFile,
   type Prepared,
   type ProfileMatch,
+  type SourcePart,
 } from "../core/pipeline";
-import {
-  MAX_BATCH,
-  type AccountInfo,
-  type ConfigResponse,
-  type ImportRequest,
-  type ImportResponse,
-  type ParseResult,
-} from "../core/types";
+import { MAX_BATCH, type AccountInfo, type ConfigResponse, type ImportRequest, type ImportResponse } from "../core/types";
 
 const SECRET_KEY = "app-secret";
 /** GET /api/config (budget currency, accounts without YNAB IDs), kept to review files offline. */
 const CONFIG_KEY = "config";
 /** Prefix of the account last chosen for a format: "account-for:CH BCV" → "bcv-savings". */
 const ACCOUNT_FOR = "account-for:";
+/** Prefix of the account last chosen for a bank account of a statement, by a hash of its IBAN. */
+const ACCOUNT_FOR_SOURCE = "account-for-source:";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const el = {
@@ -42,7 +41,7 @@ const el = {
   format: $<HTMLSelectElement>("format"),
   formatHint: $<HTMLParagraphElement>("format-hint"),
   accountBox: $<HTMLDivElement>("account-box"),
-  account: $<HTMLSelectElement>("account"),
+  accountList: $<HTMLDivElement>("account-list"),
   accountHint: $<HTMLParagraphElement>("account-hint"),
   status: $<HTMLParagraphElement>("status"),
   review: $<HTMLElement>("review"),
@@ -58,29 +57,30 @@ const el = {
   cancel: $<HTMLButtonElement>("cancel"),
 };
 
-/** File being reviewed, kept so it can be read again with another format. */
-let loaded: { name: string; bytes: Uint8Array } | undefined;
-/** The file read with the chosen format, kept so another account does not read it again. */
-let parsed: ParseResult | undefined;
+/** Files being reviewed (zip archives expanded), kept so they can be read again with another format. */
+let loaded: InputFile[] | undefined;
+/** Files of an archive that are not statements, left aside (named under the format list). */
+let ignored: string[] = [];
 /**
- * What the review screen shows: `parsed` prepared for the chosen account. `routes` is set
- * when the file is split by currency between the accounts of its format (`currencyRoutes`).
+ * The files read with the chosen format: one part per file, or per bank account for camt.053
+ * statements, each with the key of its chosen YNAB account (by the user or suggested), so
+ * choosing another account does not read the files again.
  */
+let reading: { profile: string; parts: SourcePart[]; chosen: (string | undefined)[] } | undefined;
+/** What the review screen shows: each part prepared for its account, with its currency routes. */
 let current:
   | {
       profile: string;
-      account?: AccountInfo;
-      routes?: CurrencyRoutes;
       currency?: string;
-      prepared: Prepared;
+      views: { part: SourcePart; account?: AccountInfo; routes?: CurrencyRoutes; prepared: Prepared }[];
+      /** Account keys this review was prepared for: Send waits until they match the lists. */
+      chosen: (string | undefined)[];
     }
   | undefined;
 /** Configured accounts and budget currency; undefined until the app secret has given access to them. */
 let accounts: AccountInfo[] | undefined;
 let budgetCurrency: string | undefined;
 applyConfig(loadConfig());
-/** Account most recently chosen for `parsed` (by the user or suggested), even while still being prepared. */
-let chosenKey: string | undefined;
 /** True while batches are being sent: the review must not change under the user. */
 let sending = false;
 const SUPPORTED = PROFILES.filter((p) => !p.unsupported).sort((a, b) => a.name.localeCompare(b.name));
@@ -191,16 +191,33 @@ function setConfig(config: ConfigResponse | undefined): void {
   applyConfig(config);
   store(CONFIG_KEY, config ? JSON.stringify(config) : null);
   const list = config?.accounts;
-  // A file under review gets the new list, keeping the chosen account if it still exists.
+  // A file under review gets the new list, keeping the chosen accounts if they still exist.
   // Not during a send: the review stays as sent, the list is used for the next file.
-  if (parsed && !sending) {
-    const keep = chosenKey ?? rememberedAccount(parsed.profile);
-    void chooseAccount(suggestAccount(list ?? [], parsed.profile, keep), { quiet: true });
+  if (reading && !sending) {
+    reading.chosen = reading.parts.map((part, i) =>
+      suggestFor(list ?? [], reading!.profile, part, reading!.chosen[i]),
+    );
+    void prepareAll({ quiet: true });
   }
 }
 
-function rememberedAccount(profile: string): string | undefined {
-  return stored(ACCOUNT_FOR + profile);
+/**
+ * Account proposed for a part: the one chosen for this bank account (IBAN) or for the format
+ * on this device if it still exists, else the first account configured for the format.
+ */
+function suggestFor(list: AccountInfo[], profile: string, part: SourcePart, keep?: string): string | undefined {
+  const remembered = keep ?? (part.source ? stored(ACCOUNT_FOR_SOURCE + sourceKey(part.source)) : undefined);
+  return suggestAccount(list, profile, remembered ?? stored(ACCOUNT_FOR + profile))?.key;
+}
+
+/** Short, non-reversible-at-a-glance key for a bank account identifier (FNV-1a). */
+function sourceKey(source: string): string {
+  let hash = 0x811c9dc5;
+  for (const ch of source.replace(/\s/g, "")) {
+    hash ^= ch.charCodeAt(0);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
 }
 
 function showSettings(open: boolean): void {
@@ -232,25 +249,44 @@ el.secretClear.addEventListener("click", () => {
 // --- File reading
 
 el.file.addEventListener("change", () => {
-  const file = el.file.files?.[0];
-  if (file) void handleFile(file);
+  const files = [...(el.file.files ?? [])];
+  if (files.length) void handleFiles(files);
   el.file.value = "";
 });
 
-async function handleFile(file: File): Promise<void> {
+const SEVERAL_FILES = "Several files can only be read together when they are camt.053 statements.";
+
+async function handleFiles(files: File[]): Promise<void> {
   resetReview();
+  ignored = [];
   const generation = fileGeneration;
   el.formatBox.hidden = true;
   el.accountBox.hidden = true;
-  setStatus(`Reading "${file.name}"…`);
+  const name = files.length === 1 ? `"${files[0]!.name}"` : `${files.length} files`;
+  setStatus(`Reading ${name}…`);
   let matches: ProfileMatch[];
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
+    const read = await Promise.all(files.map(async (f) => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })));
     if (generation !== fileGeneration) return;
-    loaded = { name: file.name, bytes };
-    matches = detectProfiles(PROFILES, file.name, bytes);
+    const expanded = expandFiles(read);
+    const isCamt = (f: InputFile) =>
+      detectProfiles(PROFILES, f.name, f.bytes).some((m) => m.by === "content" && m.profile.parser === "camt053");
+    // In an archive holding statements, other files (a PDF copy, a readme…) are left aside.
+    const archived = expanded.filter((f) => f.archive);
+    const asideFromArchive = archived.some(isCamt) ? archived.filter((f) => !isCamt(f)) : [];
+    loaded = expanded.filter((f) => !asideFromArchive.includes(f));
+    ignored = asideFromArchive.map((f) => f.name);
+    if (!loaded.length) throw new Error("the archive is empty");
+    if (loaded.length > 1) {
+      // Several statements (or a zip of them): all must be camt.053, read together.
+      if (!loaded.every(isCamt)) throw new Error(SEVERAL_FILES);
+      matches = detectProfiles(PROFILES, loaded[0]!.name, loaded[0]!.bytes).filter((m) => m.by === "content");
+    } else {
+      matches = detectProfiles(PROFILES, loaded[0]!.name, loaded[0]!.bytes);
+    }
   } catch (e) {
-    if (generation === fileGeneration) setStatus(`Cannot read "${file.name}": ${(e as Error).message}`, "error");
+    if (generation === fileGeneration) setStatus(`Cannot read ${name}: ${(e as Error).message}`, "error");
+    loaded = undefined;
     return;
   }
 
@@ -261,6 +297,9 @@ async function handleFile(file: File): Promise<void> {
   const chosen = byContent ?? (candidates.length === 1 ? candidates[0] : undefined);
   const unsupported = matches.find((m) => m.profile.unsupported)?.profile;
   showFormats(candidates, chosen, unsupported);
+  if (ignored.length) {
+    el.formatHint.textContent += `${el.formatHint.textContent ? " " : ""}Not statements, left aside: ${ignored.join(", ")}.`;
+  }
   if (chosen) {
     await readWith(chosen);
   } else {
@@ -305,71 +344,133 @@ el.format.addEventListener("change", () => {
   }
 });
 
-/** Fills the account list: accounts configured for the format first, then the others. */
-function showAccounts(profile: string, chosen?: AccountInfo): void {
+/** Reads the loaded files with a format: one part, or one per bank account for camt.053. */
+async function readWith(profile: BankProfile): Promise<void> {
+  resetReview();
+  el.accountBox.hidden = true;
+  if (!loaded) return;
+  let parts: SourcePart[];
+  try {
+    if (profile.parser === "camt053") {
+      parts = readStatements(loaded, profile.name);
+      if (!parts.length) throw new Error("No statement in these files");
+    } else {
+      if (loaded.length > 1) throw new Error(SEVERAL_FILES);
+      parts = [{ result: parseExport(loaded[0]!.bytes, profile), duplicates: 0 }];
+    }
+  } catch (e) {
+    setStatus((e as Error).message, "error");
+    return;
+  }
+  reading = {
+    profile: profile.name,
+    parts,
+    chosen: parts.map((part) => suggestFor(accounts ?? [], profile.name, part)),
+  };
+  await prepareAll();
+}
+
+/** Fills one account list per part: accounts configured for the format first, then the others. */
+function showAccounts(): void {
+  if (!reading) return;
   el.accountBox.hidden = false;
   const list = accounts ?? [];
-  el.account.hidden = list.length === 0;
+  const { profile, parts, chosen } = reading;
   el.accountHint.textContent = accounts
     ? list.length
       ? ""
       : "No YNAB account is configured in the Worker (ACCOUNTS)."
     : "Save the app secret in the settings to choose the YNAB account.";
-  if (!list.length) return;
-  const option = (a: AccountInfo) => new Option(`${a.label} (${a.currency})`, a.key, false, a === chosen);
+  if (!list.length) {
+    el.accountList.replaceChildren();
+    return;
+  }
   const linked = list.filter((a) => a.formats.includes(profile));
   const others = list.filter((a) => !linked.includes(a));
-  const groups: HTMLElement[] = [new Option(chosen ? "" : "Choose…", "", false, !chosen)];
-  for (const [label, items] of [
-    ["For this format", linked],
-    [linked.length ? "Other accounts" : "Accounts", others],
-  ] as const) {
-    if (!items.length) continue;
-    const group = document.createElement("optgroup");
-    group.label = label;
-    group.append(...items.map(option));
-    groups.push(group);
-  }
-  el.account.replaceChildren(...groups);
+  el.accountList.replaceChildren(
+    ...parts.flatMap((part, i) => {
+      // A bank account without operations in these statements needs no YNAB account.
+      if (parts.length > 1 && part.result.rows.length === 0) return [];
+      const id = `account-${i}`;
+      const label = document.createElement("label");
+      label.htmlFor = id;
+      const count = part.result.rows.length;
+      label.textContent =
+        parts.length > 1 || part.label
+          ? `YNAB account for ${part.label ?? `file ${i + 1}`} (${count} operation${count === 1 ? "" : "s"})`
+          : "YNAB account";
+      const select = document.createElement("select");
+      select.id = id;
+      select.className = "account";
+      select.disabled = sending;
+      const key = chosen[i];
+      const option = (a: AccountInfo) => new Option(`${a.label} (${a.currency})`, a.key, false, a.key === key);
+      const groups: HTMLElement[] = [new Option(key ? "" : "Choose…", "", false, !key)];
+      for (const [title, items] of [
+        ["For this format", linked],
+        [linked.length ? "Other accounts" : "Accounts", others],
+      ] as const) {
+        if (!items.length) continue;
+        const group = document.createElement("optgroup");
+        group.label = title;
+        group.append(...items.map(option));
+        groups.push(group);
+      }
+      select.replaceChildren(...groups);
+      select.addEventListener("change", () => chooseAccount(i, select.value || undefined));
+      const row = document.createElement("div");
+      row.className = "account-row";
+      row.append(label, select);
+      return row;
+    }),
+  );
 }
 
-el.account.addEventListener("change", () => {
-  if (!parsed) return;
-  const account = accounts?.find((a) => a.key === el.account.value);
-  // Remembered per format: the next export of this bank goes to the same account.
-  store(ACCOUNT_FOR + parsed.profile, account?.key ?? null);
-  void chooseAccount(account);
-});
+function chooseAccount(index: number, key: string | undefined): void {
+  if (!reading) return;
+  reading.chosen[index] = key;
+  // Remembered per bank account (IBAN) when the file names one, else per format: the next
+  // export of this bank goes to the same account.
+  const part = reading.parts[index]!;
+  store(part.source ? ACCOUNT_FOR_SOURCE + sourceKey(part.source) : ACCOUNT_FOR + reading.profile, key ?? null);
+  void prepareAll();
+}
 
 const FETCHING_RATES = "Fetching ECB exchange rates…";
 const CHOOSE_ACCOUNT = "Choose the YNAB account for this file.";
 
 /**
- * Prepares the file read for the given account (its currency, then ECB rates) and shows it.
- * `quiet` (account list refreshed in the background): only replaces this function's own
- * status messages, so a message such as "App secret rejected" stays visible.
+ * Prepares every part for its account (its currency, then ECB rates fetched once for all
+ * parts) and shows them. `quiet` (account list refreshed in the background): only replaces
+ * this function's own status messages, so a message such as "App secret rejected" stays visible.
  */
-async function chooseAccount(account: AccountInfo | undefined, { quiet = false } = {}): Promise<void> {
-  if (!parsed) return;
+async function prepareAll({ quiet = false } = {}): Promise<void> {
+  if (!reading) return;
   const generation = ++fileGeneration;
   const stale = () => generation !== fileGeneration;
-  chosenKey = account?.key;
   const status = (text: string, kind?: "error") => {
     if (!quiet || [FETCHING_RATES, CHOOSE_ACCOUNT, ""].includes(el.status.textContent ?? "")) setStatus(text, kind);
   };
-  const result = withAccountCurrency(parsed, account?.currency);
-  showAccounts(result.profile, account);
-  // Read once here: a configuration refreshed meanwhile prepares the file again.
+  const { profile, parts } = reading;
+  const chosen = [...reading.chosen];
+  const chosenAccounts = chosen.map((key) => accounts?.find((a) => a.key === key));
+  // The review on screen belongs to the previous choice until this one is ready.
+  el.send.disabled = true;
+  const results = parts.map((part, i) => withAccountCurrency(part.result, chosenAccounts[i]?.currency));
+  showAccounts();
+  // Read once here: a configuration refreshed meanwhile prepares the files again.
   const budget = budgetCurrency;
   try {
-    const range = budget ? foreignRange(result.rows, budget) : undefined;
+    const ranges = budget ? results.map((r) => foreignRange(r.rows, budget)).filter((r) => r !== undefined) : [];
     let rates: RateTable = {};
     let ratesError: string | undefined;
-    if (range && budget) {
+    if (ranges.length && budget) {
       status(FETCHING_RATES);
+      const currencies = [...new Set(ranges.flatMap((r) => r.currencies))];
+      const from = ranges.map((r) => r.from).sort()[0]!;
       try {
         // Rates up to today: a later fixing proves that a missing weekday was a holiday.
-        rates = await fetchRates([...range.currencies, budget], range.from, todayIso());
+        rates = await fetchRates([...currencies, budget], from, todayIso());
       } catch (e) {
         // Only the rows in another currency depend on the rates: they are listed as skipped,
         // the rest stays importable.
@@ -377,31 +478,26 @@ async function chooseAccount(account: AccountInfo | undefined, { quiet = false }
       }
     }
     if (stale()) return;
-    const prepared = prepare(result, { budgetCurrency: budget, rates, ratesError });
-    const routes = currencyRoutes(accounts ?? [], result.profile, account, budget);
-    current = { profile: result.profile, account, routes, currency: budget, prepared };
+    // Each part is numbered on its own, as a single file for its account would be.
+    const views = parts.map((part, i) => ({
+      part,
+      account: chosenAccounts[i],
+      // A statement is one bank account: all of it goes to the account chosen for its IBAN.
+      // The format "ISO camt.053" is shared by every bank, so its currency routes would mix banks.
+      routes: part.source ? undefined : currencyRoutes(accounts ?? [], profile, chosenAccounts[i], budget),
+      prepared: prepare(results[i]!, { budgetCurrency: budget, rates, ratesError }),
+    }));
+    current = { profile, currency: budget, views, chosen };
     renderReview();
     // Without accounts, the hint under the list says why.
-    status(account || !accounts?.length ? "" : CHOOSE_ACCOUNT);
+    const missing = parts.some((part, i) => part.result.rows.length > 0 && !chosenAccounts[i]);
+    status(!missing || !accounts?.length ? "" : CHOOSE_ACCOUNT);
   } catch (e) {
     if (!stale()) status((e as Error).message, "error");
   }
 }
 
-async function readWith(profile: BankProfile): Promise<void> {
-  resetReview();
-  el.accountBox.hidden = true;
-  if (!loaded) return;
-  try {
-    parsed = parseExport(loaded.bytes, profile);
-  } catch (e) {
-    setStatus((e as Error).message, "error");
-    return;
-  }
-  await chooseAccount(suggestAccount(accounts ?? [], profile.name, rememberedAccount(profile.name)));
-}
-
-/** File received through Android sharing: stored in the cache by the service worker. */
+/** Files received through Android sharing: stored in the cache by the service worker. */
 async function handleSharedFile(): Promise<void> {
   history.replaceState(null, "", "/");
   const lost = "No file was received from the share. Pick it below.";
@@ -409,57 +505,77 @@ async function handleSharedFile(): Promise<void> {
     setStatus(lost, "error");
     return;
   }
-  let file: File;
+  const files: File[] = [];
   try {
     const cache = await caches.open("share");
-    const response = await cache.match("/shared-file");
-    await cache.delete("/shared-file");
-    if (!response) {
-      setStatus(lost, "error");
-      return;
+    for (const request of await cache.keys()) {
+      const response = await cache.match(request);
+      await cache.delete(request);
+      if (!response) continue;
+      const name = decodeURIComponent(response.headers.get("X-Filename") ?? "shared file");
+      files.push(new File([await response.blob()], name));
     }
-    const name = decodeURIComponent(response.headers.get("X-Filename") ?? "shared file");
-    file = new File([await response.blob()], name);
   } catch {
     setStatus(lost, "error");
     return;
   }
-  await handleFile(file);
+  if (!files.length) {
+    setStatus(lost, "error");
+    return;
+  }
+  await handleFiles(files);
 }
 
 // --- Review screen
 
+/** Groups to send, one per YNAB account, over all parts. */
+function sendGroups(): ReturnType<typeof routeTransactions> {
+  return (current?.views ?? []).flatMap((v) =>
+    v.account ? routeTransactions(v.prepared.transactions, v.routes, v.account) : [],
+  );
+}
+
 function renderReview(): void {
   if (!current) return;
-  const { profile, account, routes, prepared } = current;
-  const budget = prepared.unknownCurrency ? undefined : current.currency;
+  const { profile, views } = current;
+  const unknownCurrency = views.some((v) => v.prepared.unknownCurrency);
+  const budget = unknownCurrency ? undefined : current.currency;
   const formatAmount = (milli: number) => formatIn(milli, budget ?? "");
-  const { transactions, skipped } = prepared;
-  el.reviewTitle.textContent = `${profile} · ${transactions.length} transaction${transactions.length > 1 ? "s" : ""}`;
+  const rows = views.flatMap((v) => v.prepared.transactions.map((t) => ({ t, v })));
+  const transactions = rows.map((r) => r.t);
+  const duplicates = views.reduce((n, v) => n + v.part.duplicates, 0);
+  el.reviewTitle.textContent =
+    `${profile} · ${transactions.length} transaction${transactions.length > 1 ? "s" : ""}` +
+    (duplicates ? ` (${duplicates} listed by several statements, counted once)` : "");
   const out = transactions.filter((t) => t.amount < 0).reduce((s, t) => s + t.amount, 0);
   const inflow = transactions.filter((t) => t.amount > 0).reduce((s, t) => s + t.amount, 0);
   const currency = budget ? ` ${budget}` : "";
   el.reviewTotal.textContent = `Outflow ${formatAmount(-out)} · Inflow ${formatAmount(inflow)}${currency}`;
   el.amountHeader.textContent = budget ?? "Amount";
-  const groups = account ? routeTransactions(transactions, routes, account) : [];
-  // Only shown when this file really goes to several accounts.
+  const groups = sendGroups();
+  // Only shown when the files really go to several accounts.
   const split = groups.length > 1;
   el.routeHeader.hidden = !split;
-  if (split && account) {
-    // Which account each currency of the file goes to, e.g. "YUH CHF: 30 (CHF, USD) · YUH EUR: 5 (EUR)".
+  // Two bank accounts sent to the same YNAB account would number their import_ids separately
+  // and could take each other's IDs: YNAB would then drop real transactions as duplicates.
+  const sameTarget = groups.length !== new Set(groups.map((g) => g.account.key)).size;
+  if (sameTarget) {
+    el.accountHint.textContent = "Two bank accounts go to the same YNAB account: choose a different one for each.";
+  } else if (split) {
+    // Which account each part of the files goes to, e.g. "YUH CHF: 30 (CHF, USD) · YUH EUR: 5 (EUR)".
     el.accountHint.textContent =
-      "Split by currency: " +
+      "Sent to " +
       groups
         .map(({ account: target }) => {
-          const sent = transactions.filter((t) => accountFor(t, routes, account).key === target.key);
-          const currencies = [...new Set(sent.map((t) => t.currency))].sort().join(", ");
+          const sent = rows.filter(({ t, v }) => v.account && accountFor(t, v.routes, v.account).key === target.key);
+          const currencies = [...new Set(sent.map(({ t }) => t.currency))].sort().join(", ");
           return `${target.label}: ${sent.length} (${currencies})`;
         })
         .join(" · ");
   }
 
   el.rows.replaceChildren(
-    ...transactions.map((t) => {
+    ...rows.map(({ t, v }) => {
       const tr = document.createElement("tr");
       const date = cell(t.date, "date");
       const payee = cell(t.payee_name);
@@ -471,25 +587,35 @@ function renderReview(): void {
       }
       const amount = cell(formatAmount(t.amount), `num ${t.amount < 0 ? "neg" : "pos"}`);
       tr.append(date, payee);
-      if (split && account) tr.append(cell(accountFor(t, routes, account).label, "route"));
+      if (split && v.account) tr.append(cell(accountFor(t, v.routes, v.account).label, "route"));
       tr.append(amount);
       return tr;
     }),
   );
 
+  const skipped = views.flatMap((v) =>
+    v.prepared.skipped.map((s) => ({ ...s, where: views.length > 1 ? v.part.label : undefined })),
+  );
   el.skippedBox.hidden = skipped.length === 0;
   el.skippedTitle.textContent = `${skipped.length} row${skipped.length > 1 ? "s" : ""} not imported`;
   el.skipped.replaceChildren(
     ...skipped.map((s) => {
       const li = document.createElement("li");
-      li.textContent = `${s.line ? `Line ${s.line} · ` : ""}${s.reason} — ${s.raw}`;
+      const where = [s.where, s.file, s.line ? `${s.file ? "entry" : "Line"} ${s.line}` : ""].filter(Boolean).join(", ");
+      li.textContent = `${where ? `${where} · ` : ""}${s.reason} — ${s.raw}`;
       return li;
     }),
   );
 
-  const labels = groups.length ? groups.map((g) => g.account.label) : account ? [account.label] : [];
+  const labels = groups.map((g) => g.account.label);
   el.send.textContent = labels.length ? `Send to YNAB (${labels.join(", ")})` : "Send to YNAB";
-  el.send.disabled = transactions.length === 0 || !account || prepared.unknownCurrency;
+  el.send.disabled =
+    sending ||
+    transactions.length === 0 ||
+    views.some((v) => !v.account && v.prepared.transactions.length > 0) ||
+    unknownCurrency ||
+    sameTarget ||
+    current.chosen.some((key, i) => key !== reading?.chosen[i]);
   el.review.hidden = false;
   el.review.scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -505,8 +631,7 @@ function cell(text: string, className?: string): HTMLTableCellElement {
 function resetReview(): void {
   ++fileGeneration;
   current = undefined;
-  parsed = undefined;
-  chosenKey = undefined;
+  reading = undefined;
   el.review.hidden = true;
   el.rows.replaceChildren();
 }
@@ -523,24 +648,27 @@ el.cancel.addEventListener("click", () => {
 
 el.send.addEventListener("click", () => void send());
 
+function setControlsDisabled(disabled: boolean): void {
+  el.send.disabled = disabled;
+  el.file.disabled = disabled;
+  el.format.disabled = disabled;
+  for (const select of el.accountList.querySelectorAll("select")) select.disabled = disabled;
+}
+
 async function send(): Promise<void> {
-  if (!current?.account || current.prepared.unknownCurrency) return;
+  if (!current || el.send.disabled || current.chosen.some((key, i) => key !== reading?.chosen[i])) return;
   const secret = loadSecret();
   if (!secret) {
     setStatus("Enter the app secret first.", "error");
     showSettings(true);
     return;
   }
-  const { account, routes, prepared } = current;
-  const groups = routeTransactions(prepared.transactions, routes, account);
+  const groups = sendGroups();
   /** Result per account, in sending order: "YUH CHF: 30 created, 2 already present". */
   const results: string[] = [];
   const summary = () => results.join(" · ");
   sending = true;
-  el.send.disabled = true;
-  el.file.disabled = true;
-  el.format.disabled = true;
-  el.account.disabled = true;
+  setControlsDisabled(true);
   try {
     // Accounts, then batches, are sent one after the other. If one fails, sending everything
     // again is safe: the import_ids make YNAB skip the transactions already created.
@@ -586,10 +714,8 @@ async function send(): Promise<void> {
     setStatus(`Sending failed: ${(e as Error).message}`, "error");
   } finally {
     sending = false;
-    el.send.disabled = false;
-    el.file.disabled = false;
-    el.format.disabled = false;
-    el.account.disabled = false;
+    setControlsDisabled(false);
+    if (current) renderReview();
   }
 }
 

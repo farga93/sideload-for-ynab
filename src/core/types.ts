@@ -38,6 +38,8 @@ export interface ParsedRow {
 /** Row left out by a parser, shown on screen with the reason. */
 export interface SkippedRow {
   line: number;
+  /** File the row comes from, when several files are read together. */
+  file?: string;
   reason: string;
   raw: string;
 }

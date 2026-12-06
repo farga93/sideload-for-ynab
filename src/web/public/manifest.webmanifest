@@ -28,8 +28,14 @@
             "text/plain",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "application/octet-stream",
+            "application/zip",
+            "application/x-zip-compressed",
+            "application/xml",
+            "text/xml",
             ".csv",
-            ".xlsx"
+            ".xlsx",
+            ".xml",
+            ".zip"
           ]
         }
       ]

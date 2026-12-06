@@ -2,7 +2,9 @@ import type { BankProfile } from "./catalog";
 import { profilesForFilename } from "./catalog";
 import { convert, CURRENCY_CODE, type RateTable } from "./fx";
 import { assignImportIds } from "./importId";
+import { unzipSync } from "fflate";
 import { isBcvExport, parseBcv } from "./parsers/bcv";
+import { isCamt053, parseCamt053, type CamtStatement, type StatementSkip } from "./parsers/camt053";
 import { decodeText, parseWithProfile } from "./profile";
 import type { AccountInfo, ParsedRow, ParseResult, PreparedTransaction, SkippedRow, Transaction } from "./types";
 
@@ -22,6 +24,8 @@ export function detectProfiles(profiles: BankProfile[], filename: string, bytes:
   if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
     // An xlsx file is a zip archive: "PK" signature.
     if (isBcvExport(bytes)) byContent.push(...profiles.filter((p) => p.parser === "bcv"));
+  } else if (isCamt053(bytes)) {
+    byContent.push(...profiles.filter((p) => p.parser === "camt053"));
   } else {
     const firstLine = decodeText(bytes.subarray(0, 4096)).replace(/^\ufeff/, "").split(/\r?\n/, 1)[0] ?? "";
     byContent.push(...profiles.filter((p) => p.detectHeader?.test(firstLine)));
@@ -41,7 +45,113 @@ export function detectProfiles(profiles: BankProfile[], filename: string, bytes:
 export function parseExport(bytes: Uint8Array, profile: BankProfile): ParseResult {
   if (profile.unsupported) throw new Error(`The "${profile.name}" format is not supported: ${profile.unsupported}`);
   if (profile.parser === "bcv") return { ...parseBcv(bytes), profile: profile.name };
+  if (profile.parser === "camt053") {
+    const parts = readStatements([{ name: "", bytes }], profile.name);
+    if (parts.length > 1) throw new Error("This file holds statements of several accounts");
+    return parts[0]?.result ?? { profile: profile.name, rows: [], skipped: [] };
+  }
   return parseWithProfile(bytes, profile, { currency: "" });
+}
+
+export interface InputFile {
+  name: string;
+  bytes: Uint8Array;
+  /** Name of the zip archive the file was taken from, if any. */
+  archive?: string;
+}
+
+/** What the review screen reads separately: one file, or the statements of one account. */
+export interface SourcePart {
+  /** Account identifier found in the file (IBAN of a camt.053 statement), if any. */
+  source?: string;
+  /** Short name of that account for the screen, e.g. "account •••• 1234". */
+  label?: string;
+  result: ParseResult;
+  /** Entries dropped because an overlapping statement already listed them. */
+  duplicates: number;
+}
+
+/**
+ * Replaces each zip archive by the files it holds (a BCV zip of camt.053 statements). An xlsx
+ * workbook is a zip too and is kept as is. Folders and hidden files are left out.
+ */
+export function expandFiles(files: InputFile[]): InputFile[] {
+  return files.flatMap((file) => {
+    const { bytes } = file;
+    if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) return [file];
+    const entries = unzipSync(bytes, {
+      filter: (f) => !f.name.endsWith("/") && !f.name.split("/").some((part) => part.startsWith(".")),
+    });
+    if ("xl/workbook.xml" in entries || "[Content_Types].xml" in entries) return [file];
+    return Object.entries(entries)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, content]) => ({ name: name.split("/").pop()!, bytes: content, archive: file.name }));
+  });
+}
+
+/**
+ * Reads camt.053 files together: their statements are grouped by account (IBAN), one part
+ * each, and an entry listed by several statements of the same account (BCV gives a day's
+ * statement and the week's statement) is kept once. Two entries are the same when they have
+ * the same bank reference (`AcctSvcrRef`), or, without one, the same date, amount, currency
+ * and text; within one statement, identical entries are distinct operations and all kept.
+ * Statements are read oldest first, so rows keep the order of the bank.
+ */
+export function readStatements(files: InputFile[], profileName: string): SourcePart[] {
+  const statements: CamtStatement[] = [];
+  for (const file of files) {
+    try {
+      // Entry numbers restart in each file: with several files, skipped rows name theirs.
+      const named = (s: StatementSkip): StatementSkip => (files.length > 1 ? { ...s, file: file.name } : s);
+      statements.push(...parseCamt053(file.bytes).map((st) => ({ ...st, skipped: st.skipped.map(named) })));
+    } catch (e) {
+      throw new Error(`${file.name ? `"${file.name}": ` : ""}${(e as Error).message}`);
+    }
+  }
+  const byAccount = new Map<string, CamtStatement[]>();
+  for (const s of statements) byAccount.set(s.account, [...(byAccount.get(s.account) ?? []), s]);
+  return [...byAccount].map(([account, list]) => {
+    list.sort((a, b) => (a.from + a.to < b.from + b.to ? -1 : a.from + a.to > b.from + b.to ? 1 : 0));
+    const rows: ParsedRow[] = [];
+    const skipped: StatementSkip[] = [];
+    let duplicates = 0;
+    // Keeps the first listing of each entry: same key in another statement is a duplicate,
+    // the same key repeated within one statement is another operation.
+    const keptRows = new Map<string, number>();
+    const keptSkips = new Map<string, number>();
+    const once = <T>(items: T[], keyOf: (item: T) => string, kept: Map<string, number>): T[] => {
+      const seenHere = new Map<string, number>();
+      const fresh = items.filter((item) => {
+        const key = keyOf(item);
+        const occurrence = (seenHere.get(key) ?? 0) + 1;
+        seenHere.set(key, occurrence);
+        return occurrence > (kept.get(key) ?? 0);
+      });
+      for (const [key, count] of seenHere) kept.set(key, Math.max(kept.get(key) ?? 0, count));
+      return fresh;
+    };
+    for (const statement of list) {
+      const fresh = once(
+        statement.rows,
+        ({ ref, ...row }) => (ref ? `ref:${ref}` : `row:${row.date}|${row.amount}|${row.currency}|${row.payee}|${row.memo ?? ""}`),
+        keptRows,
+      );
+      duplicates += statement.rows.length - fresh.length;
+      rows.push(...fresh.map(({ ref: _ref, ...row }) => row));
+      skipped.push(...once(statement.skipped, (s) => (s.ref ? `ref:${s.ref}` : `skip:${s.reason}|${s.raw}`), keptSkips));
+    }
+    // An entry pending in one statement and booked in a later one is imported: not skipped.
+    const bookedRefs = new Set(list.flatMap((s) => s.rows.map((r) => r.ref)).filter(Boolean));
+    const stillSkipped = skipped
+      .filter((s) => !(s.ref && bookedRefs.has(s.ref)))
+      .map(({ ref: _ref, ...s }): SkippedRow => s);
+    return {
+      source: account || undefined,
+      label: account ? `account •••• ${account.replace(/\s/g, "").slice(-4)}` : undefined,
+      result: { profile: profileName, rows, skipped: stillSkipped },
+      duplicates,
+    };
+  });
 }
 
 /**
