@@ -85,7 +85,7 @@ input[type="password"] {
   font: inherit;
 }
 
-button, .file span {
+button, a.button, .file span {
   display: inline-block;
   min-height: 44px;
   padding: 10px 16px;
@@ -100,12 +100,15 @@ button, .file span {
 
 button.ghost { background: transparent; color: var(--accent); }
 button:disabled { opacity: 0.55; cursor: progress; }
-button:focus-visible, .file input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px; }
+button:focus-visible, a.button:focus-visible, .file input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px; }
 
 .file { margin: 0; font-weight: 400; }
 .file input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+
+a.button { text-decoration: none; }
+#open-ynab-box { margin: 0; }
 
 #status:empty { display: none; }
 #status { margin: 0; padding: 12px 16px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); }
