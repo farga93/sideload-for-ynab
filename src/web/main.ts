@@ -265,6 +265,7 @@ el.file.addEventListener("change", () => {
 const SEVERAL_FILES = "Several files can only be read together when they are camt.053 statements.";
 
 async function handleFiles(files: File[]): Promise<void> {
+  el.openYnabBox.hidden = true;
   resetReview();
   ignored = [];
   const generation = fileGeneration;
@@ -681,6 +682,7 @@ async function send(): Promise<void> {
   /** Result per account, in sending order: "YUH CHF: 30 created, 2 already present". */
   const results: string[] = [];
   const summary = () => results.join(" · ");
+  el.openYnabBox.hidden = true;
   sending = true;
   setControlsDisabled(true);
   try {
@@ -703,6 +705,7 @@ async function send(): Promise<void> {
         if (res.status === 401) {
           const done = results.length ? ` Already sent: ${summary()}.` : "";
           setStatus(`App secret rejected${to}. Check it in the settings.${done}`, "error");
+          el.openYnabBox.hidden = !results.length;
           showSettings(true);
           return;
         }
@@ -727,6 +730,8 @@ async function send(): Promise<void> {
     el.openYnabBox.hidden = false;
   } catch (e) {
     setStatus(`Sending failed: ${(e as Error).message}`, "error");
+    // Accounts sent before the error can be reviewed in YNAB already.
+    el.openYnabBox.hidden = !results.length;
   } finally {
     sending = false;
     setControlsDisabled(false);
@@ -735,8 +740,6 @@ async function send(): Promise<void> {
 }
 
 function setStatus(text: string, kind?: "error" | "ok"): void {
-  // The "Open YNAB" link only follows a successful send: any later message hides it.
-  el.openYnabBox.hidden = true;
   el.status.textContent = text;
   el.status.className = kind ?? "";
 }
@@ -754,7 +757,9 @@ navigator.storage?.persist?.().catch(() => {
   /* best effort */
 });
 // On Android, open the YNAB app when it is installed (Chrome intent link), else the web app.
+// The app opens only if it handles app.ynab.com links; no target, or an empty tab stays behind.
 if (/Android/i.test(navigator.userAgent)) {
+  el.openYnab.removeAttribute("target");
   el.openYnab.href =
     "intent://app.ynab.com/#Intent;scheme=https;package=com.youneedabudget.evergreen.app;" +
     `S.browser_fallback_url=${encodeURIComponent("https://app.ynab.com/")};end`;
