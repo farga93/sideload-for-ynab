@@ -37,14 +37,14 @@
       <section id="pick" class="card">
         <h2>Choose an export</h2>
         <p class="hint">
-          The export of your bank, as downloaded, without opening or re-saving it. Yuh and BCV are
-          recognized from the file; for other banks, choose the format from the bank2ynab catalog,
+          The export of your bank, as downloaded, without opening or re-saving it. Yuh, BCV and
+          camt.053 statements (one or several, or a zip of them) are recognized from the file; for other banks, choose the format from the bank2ynab catalog,
           then the YNAB account to send it to.
           On Android, you can also share the file straight to this app.
         </p>
         <label class="file">
-          <input id="file" type="file" accept=".csv,.CSV,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
-          <span>Choose a file…</span>
+          <input id="file" type="file" multiple accept=".csv,.CSV,.xlsx,.xml,.zip,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/xml,text/xml,application/zip" />
+          <span>Choose files…</span>
         </label>
         <div id="format-box" class="format" hidden>
           <label for="format">Bank format</label>
@@ -52,8 +52,7 @@
           <p id="format-hint" class="hint"></p>
         </div>
         <div id="account-box" class="format" hidden>
-          <label for="account">YNAB account</label>
-          <select id="account"></select>
+          <div id="account-list"></div>
           <p id="account-hint" class="hint"></p>
         </div>
       </section>

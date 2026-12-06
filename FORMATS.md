@@ -2,7 +2,7 @@
 
 <!-- Generated from catalog/ by test/formats.test.ts. Do not edit by hand: run `npx vitest run test/formats.test.ts -u`. -->
 
-Sideload reads 115 bank export formats: those of the [bank2ynab](https://github.com/bank2ynab/bank2ynab) catalog (pinned copy in `catalog/bank2ynab.conf`) and Sideload's own (`catalog/local.conf`). The app proposes a format from the file's name (or content), and you can always pick one in the *Bank format* list.
+Sideload reads 116 bank export formats: those of the [bank2ynab](https://github.com/bank2ynab/bank2ynab) catalog (pinned copy in `catalog/bank2ynab.conf`) and Sideload's own (`catalog/local.conf`). The app proposes a format from the file's name (or content), and you can always pick one in the *Bank format* list.
 
 Your bank is missing or its format has changed? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -235,6 +235,7 @@ Your bank is missing or its format has changed? See [CONTRIBUTING.md](CONTRIBUTI
 | --- | --- | --- |
 | Crypto.com | bank2ynab | `.csv` |
 | Hibiscus banking software | bank2ynab | `.csv` |
+| ISO camt.053 | Sideload | `.xml` |
 | Mint | bank2ynab | `.csv` |
 | NETELLER | bank2ynab | `.csv` |
 | Personal Capital | bank2ynab | `.csv` |

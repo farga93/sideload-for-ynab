@@ -33,11 +33,15 @@ export interface ParsedRow {
   memo?: string;
   /** Line or sheet row in the source file, to locate a row skipped later (e.g. no FX rate). */
   line?: number;
+  /** File the row comes from, when several files are read together. */
+  file?: string;
 }
 
 /** Row left out by a parser, shown on screen with the reason. */
 export interface SkippedRow {
   line: number;
+  /** File the row comes from, when several files are read together. */
+  file?: string;
   reason: string;
   raw: string;
 }
