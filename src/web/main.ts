@@ -207,6 +207,12 @@ function setConfig(config: ConfigResponse | undefined): void {
  */
 function suggestFor(list: AccountInfo[], profile: string, part: SourcePart, keep?: string): string | undefined {
   const remembered = keep ?? (part.source ? stored(ACCOUNT_FOR_SOURCE + sourceKey(part.source)) : undefined);
+  if (part.source && !list.some((a) => a.key === remembered)) {
+    // A new bank account: the format's account in the currency of its statement, if any.
+    const currency = part.result.rows[0]?.currency;
+    const sameCurrency = list.find((a) => a.formats.includes(profile) && a.currency === currency);
+    if (sameCurrency) return sameCurrency.key;
+  }
   return suggestAccount(list, profile, remembered ?? stored(ACCOUNT_FOR + profile))?.key;
 }
 
@@ -594,14 +600,20 @@ function renderReview(): void {
   );
 
   const skipped = views.flatMap((v) =>
-    v.prepared.skipped.map((s) => ({ ...s, where: views.length > 1 ? v.part.label : undefined })),
+    v.prepared.skipped.map((s) => ({
+      ...s,
+      where: views.length > 1 ? v.part.label : undefined,
+      // Statements number their entries, not lines.
+      unit: v.part.source ? "entry" : "Line",
+    })),
   );
   el.skippedBox.hidden = skipped.length === 0;
   el.skippedTitle.textContent = `${skipped.length} row${skipped.length > 1 ? "s" : ""} not imported`;
   el.skipped.replaceChildren(
     ...skipped.map((s) => {
       const li = document.createElement("li");
-      const where = [s.where, s.file, s.line ? `${s.file ? "entry" : "Line"} ${s.line}` : ""].filter(Boolean).join(", ");
+      const unit = s.where || s.file ? s.unit.toLowerCase() : s.unit === "entry" ? "Entry" : "Line";
+      const where = [s.where, s.file, s.line ? `${unit} ${s.line}` : ""].filter(Boolean).join(", ");
       li.textContent = `${where ? `${where} · ` : ""}${s.reason} — ${s.raw}`;
       return li;
     }),

@@ -83,7 +83,9 @@ export function parseCamt053(data: Uint8Array): CamtStatement[] {
       }
       const amountElement = child(entry, "Amt");
       const amountText = amountElement?.text ?? "";
-      if (!/^\d+(\.\d{1,2})?$/.test(amountText)) {
+      // ISO allows up to 5 decimals: zeros after the centimes are dropped, other digits refused.
+      const amountMatch = /^(\d+)(?:\.(\d{1,2})0{0,3}|\.0{1,5})?$/.exec(amountText);
+      if (!amountMatch) {
         skip(`Unreadable amount: "${amountText}"`);
         continue;
       }
@@ -92,7 +94,7 @@ export function parseCamt053(data: Uint8Array): CamtStatement[] {
         skip(`Unknown debit/credit indicator: "${indicator}"`);
         continue;
       }
-      const amount = parseBankAmount(amountText, ".");
+      const amount = parseBankAmount(amountMatch[2] ? `${amountMatch[1]}.${amountMatch[2]}` : amountMatch[1]!, ".");
       const currency = amountElement?.attrs.Ccy ?? "";
 
       const { payee, memo } = describe(entry, indicator, info);
@@ -139,9 +141,11 @@ function describe(entry: XmlElement, indicator: "DBIT" | "CRDT", info: string): 
   const details = children(child(entry, "NtryDtls"), "TxDtls");
   const party = indicator === "DBIT" ? "Cdtr" : "Dbtr";
   // v08+: RltdPties/Cdtr/Pty/Nm; earlier versions: RltdPties/Cdtr/Nm.
-  const name =
-    details.map((tx) => textAt(tx, `RltdPties/${party}/Pty/Nm`) || textAt(tx, `RltdPties/${party}/Nm`)).find(Boolean) ??
-    "";
+  const names = new Set(
+    details.map((tx) => textAt(tx, `RltdPties/${party}/Pty/Nm`) || textAt(tx, `RltdPties/${party}/Nm`)).filter(Boolean),
+  );
+  // A batch booking paying several parties keeps the bank's description of the whole entry.
+  const name = names.size === 1 || (names.size > 1 && !info) ? [...names][0]! : "";
   const remittance = details
     .flatMap((tx) => children(child(tx, "RmtInf"), "Ustrd").map((u) => u.text))
     .filter(Boolean)

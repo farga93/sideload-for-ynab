@@ -104,6 +104,23 @@ describe("parseCamt053", () => {
     expect(parseCamt053(latin1)[0]!.rows[0]!.payee).toBe("Café Müller");
   });
 
+  it("reads amounts with zeros past the centimes and pays a batch to several parties as the bank describes it", () => {
+    const [statement] = parseCamt053(
+      camtBytes([
+        week(IBAN_A, [
+          { date: "2026-11-16", amount: "12.500", debit: true, info: "PMT CARTE KIOSQUE", ref: "A1" },
+          { date: "2026-11-16", amount: "10.00000", debit: true, info: "PMT CARTE KIOSQUE", ref: "A2" },
+          { date: "2026-11-17", amount: "900.00", debit: true, batch: ["Gérance Fictive SA", "Assurance Fictive"], info: "ORDRE GROUPE 2 PAIEMENTS", ref: "A3" },
+        ]),
+      ]),
+    );
+    expect(statement!.rows.map((r) => [r.amount, r.payee])).toEqual([
+      [-12500, "KIOSQUE"],
+      [-10000, "KIOSQUE"],
+      [-900000, "ORDRE GROUPE 2 PAIEMENTS"],
+    ]);
+  });
+
   it("refuses other XML files", () => {
     const other = strToU8('<?xml version="1.0"?><Document xmlns="urn:iso:std:iso:20022:tech:xsd:pain.001.001.09"/>');
     expect(isCamt053(other)).toBe(false);
@@ -167,6 +184,59 @@ describe("camt.053 files together", () => {
       camtProfile.name,
     );
     expect([part!.result.rows.length, part!.duplicates]).toEqual([2, 0]);
+  });
+
+  it("keeps two operations that share a reference but not their data", () => {
+    const [part] = readStatements(
+      [
+        { name: "d16.xml", bytes: camtBytes([day(IBAN_A, "2026-11-16", [e("SAME", "2026-11-16", "10.00")])]) },
+        { name: "d18.xml", bytes: camtBytes([day(IBAN_A, "2026-11-18", [e("SAME", "2026-11-18", "25.00")])]) },
+      ],
+      camtProfile.name,
+    );
+    expect([part!.result.rows.length, part!.duplicates]).toEqual([2, 0]);
+  });
+
+  it("matches a copy with a reference and one without", () => {
+    const [part] = readStatements(
+      [
+        { name: "day.xml", bytes: camtBytes([day(IBAN_A, "2026-11-16", [e(undefined, "2026-11-16", "10.00")])]) },
+        { name: "week.xml", bytes: camtBytes([week(IBAN_A, [e("R1", "2026-11-16", "10.00"), e("R2", "2026-11-17", "3.00")])]) },
+      ],
+      camtProfile.name,
+    );
+    expect([part!.result.rows.length, part!.duplicates]).toEqual([2, 1]);
+  });
+
+  it("never merges statements without an account identifier", () => {
+    const anonymous = (date: string) => buildCamt([day("", date, [e(undefined, date, "5.00")])]).replace(/<Acct>.*?<\/Acct>/, "");
+    const parts = readStatements(
+      [
+        { name: "x.xml", bytes: strToU8(anonymous("2026-11-16")) },
+        { name: "y.xml", bytes: strToU8(anonymous("2026-11-16")) },
+      ],
+      camtProfile.name,
+    );
+    expect(parts.map((p) => [p.source, p.result.rows.length, p.duplicates])).toEqual([
+      [undefined, 1, 0],
+      [undefined, 1, 0],
+    ]);
+  });
+
+  it("names the file of a row skipped later, e.g. without an exchange rate", () => {
+    const eur = (date: string): CamtEntry => ({ ...e(`E${date}`, date, "4.00"), currency: "EUR" });
+    const [part] = readStatements(
+      [
+        { name: "a.xml", bytes: camtBytes([day(IBAN_A, "2026-11-16", [eur("2026-11-16")])]) },
+        { name: "b.xml", bytes: camtBytes([day(IBAN_A, "2026-11-17", [eur("2026-11-17")])]) },
+      ],
+      camtProfile.name,
+    );
+    const prepared = prepare(part!.result, { budgetCurrency: "CHF", rates: {}, ratesError: "offline" });
+    expect(prepared.skipped.map((s) => [s.file, s.line])).toEqual([
+      ["a.xml", 1],
+      ["b.xml", 1],
+    ]);
   });
 
   it("lists a skipped entry once, names its file, and not when a later statement booked it", () => {

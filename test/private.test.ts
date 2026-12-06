@@ -15,6 +15,9 @@ const exports = all.filter((f) => /\.(csv|xlsx)$/i.test(f));
 const statements = all.filter((f) => /\.(xml|zip)$/i.test(f));
 const read = (file: string): InputFile => ({ name: file, bytes: new Uint8Array(readFileSync(new URL(file, dir))) });
 const camtProfile = PROFILES.find((p) => p.parser === "camt053")!;
+const isCamt = (f: InputFile) => detectProfiles(PROFILES, f.name, f.bytes)[0]?.profile === camtProfile;
+/** Statements of the files, as the page reads them: other files of an archive left aside. */
+const statementFiles = (files: InputFile[]) => expandFiles(files).filter((f) => !f.archive || isCamt(f));
 
 function checkRows(rows: ParsedRow[]): void {
   for (const row of rows) {
@@ -38,8 +41,9 @@ describe.skipIf(exports.length === 0)("real exports (private/)", () => {
 
 describe.skipIf(statements.length === 0)("real camt.053 statements (private/)", () => {
   it.each(statements.map((f, i) => [`statement file ${i + 1}`, f] as const))("%s is read", (_, file) => {
-    const files = expandFiles([read(file)]);
-    for (const f of files) expect(detectProfiles(PROFILES, f.name, f.bytes)[0]?.profile).toBe(camtProfile);
+    const files = statementFiles([read(file)]);
+    expect(files.length).toBeGreaterThan(0);
+    for (const f of files) expect(isCamt(f)).toBe(true);
     const parts = readStatements(files, camtProfile.name);
     expect(parts.length).toBeGreaterThan(0);
     for (const part of parts) {
@@ -48,14 +52,13 @@ describe.skipIf(statements.length === 0)("real camt.053 statements (private/)", 
     }
   });
 
-  it("gives the import_ids of the xlsx exports for the operations both list", () => {
+  const xlsxFiles = exports.filter((f) => /\.xlsx$/i.test(f));
+  it.skipIf(xlsxFiles.length === 0)("gives the import_ids of the xlsx exports for the operations both list", () => {
     // Every xlsx and camt file of an account, read together; compared on the days both cover.
     const bcv = PROFILES.find((p) => p.name === "CH BCV")!;
     const options = { budgetCurrency: "CHF", rates: {} };
-    const parts = readStatements(expandFiles(statements.map(read)), camtProfile.name);
-    const xlsxIds = exports
-      .filter((f) => /\.xlsx$/i.test(f))
-      .map((f) => prepare(parseExport(read(f).bytes, bcv), options).transactions);
+    const parts = readStatements(statementFiles(statements.map(read)), camtProfile.name);
+    const xlsxIds = xlsxFiles.map((f) => prepare(parseExport(read(f).bytes, bcv), options).transactions);
     let compared = 0;
     for (const part of parts) {
       const camt = prepare(part.result, options).transactions;
@@ -70,6 +73,14 @@ describe.skipIf(statements.length === 0)("real camt.053 statements (private/)", 
         // Counts only: a failure must not print the IDs, which hold real dates and amounts.
         const ids = new Set(other.map((t) => t.import_id));
         expect(both.filter((t) => ids.has(t.import_id)).length).toBe(both.length);
+        // Same-day, same-amount operations are numbered in file order: it must be the same in
+        // both formats, or an operation would take another's import_id. Payees are compared
+        // on their first letters (xlsx labels are truncated, transfers named differently).
+        const initials = (t: { payee_name: string }) => t.payee_name.normalize("NFD").replace(/[^A-Za-z]/g, "").toUpperCase().slice(0, 4);
+        const pairs = new Set(other.map((t) => `${t.import_id}>${initials(t)}`));
+        const swapped = both.filter((t) => !pairs.has(`${t.import_id}>${initials(t)}`)).length;
+        const comparable = [...new Set(both.map(initials))].sort().join() === [...new Set(other.map(initials))].sort().join();
+        if (comparable) expect(swapped).toBe(0);
         compared += both.length;
       }
     }

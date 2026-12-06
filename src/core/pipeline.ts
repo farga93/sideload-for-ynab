@@ -4,7 +4,7 @@ import { convert, CURRENCY_CODE, type RateTable } from "./fx";
 import { assignImportIds } from "./importId";
 import { unzipSync } from "fflate";
 import { isBcvExport, parseBcv } from "./parsers/bcv";
-import { isCamt053, parseCamt053, type CamtStatement, type StatementSkip } from "./parsers/camt053";
+import { isCamt053, parseCamt053, type CamtStatement, type StatementRow, type StatementSkip } from "./parsers/camt053";
 import { decodeText, parseWithProfile } from "./profile";
 import type { AccountInfo, ParsedRow, ParseResult, PreparedTransaction, SkippedRow, Transaction } from "./types";
 
@@ -98,19 +98,25 @@ export function expandFiles(files: InputFile[]): InputFile[] {
  * Statements are read oldest first, so rows keep the order of the bank.
  */
 export function readStatements(files: InputFile[], profileName: string): SourcePart[] {
-  const statements: CamtStatement[] = [];
-  for (const file of files) {
+  const byAccount = new Map<string, CamtStatement[]>();
+  for (const [index, file] of files.entries()) {
+    let statements: CamtStatement[];
     try {
-      // Entry numbers restart in each file: with several files, skipped rows name theirs.
-      const named = (s: StatementSkip): StatementSkip => (files.length > 1 ? { ...s, file: file.name } : s);
-      statements.push(...parseCamt053(file.bytes).map((st) => ({ ...st, skipped: st.skipped.map(named) })));
+      statements = parseCamt053(file.bytes);
     } catch (e) {
       throw new Error(`${file.name ? `"${file.name}": ` : ""}${(e as Error).message}`);
     }
+    // Entry numbers restart in each file: with several files, rows and skipped rows name theirs.
+    const name = <T extends object>(item: T): T => (files.length > 1 ? { ...item, file: file.name } : item);
+    for (const [n, st] of statements.entries()) {
+      // A statement without an account identifier is never merged with another one.
+      const key = st.account ? `account:${st.account}` : `file:${index}:${n}`;
+      const named = { ...st, rows: st.rows.map(name), skipped: st.skipped.map(name) };
+      byAccount.set(key, [...(byAccount.get(key) ?? []), named]);
+    }
   }
-  const byAccount = new Map<string, CamtStatement[]>();
-  for (const s of statements) byAccount.set(s.account, [...(byAccount.get(s.account) ?? []), s]);
-  return [...byAccount].map(([account, list]) => {
+  return [...byAccount.values()].map((list) => {
+    const account = list[0]!.account;
     list.sort((a, b) => (a.from + a.to < b.from + b.to ? -1 : a.from + a.to > b.from + b.to ? 1 : 0));
     const rows: ParsedRow[] = [];
     const skipped: StatementSkip[] = [];
@@ -130,12 +136,13 @@ export function readStatements(files: InputFile[], profileName: string): SourceP
       for (const [key, count] of seenHere) kept.set(key, Math.max(kept.get(key) ?? 0, count));
       return fresh;
     };
+    // The bank's reference when every entry has one (with the data, in case a bank reuses
+    // a reference), else the data of the entry, so a copy with a reference and one without match.
+    const allRefs = list.every((s) => s.rows.every((r) => r.ref));
+    const rowKey = ({ ref, date, amount, currency, payee, memo }: StatementRow) =>
+      `${date}|${amount}|${currency}|` + (allRefs ? `ref:${ref}` : `${payee}|${memo ?? ""}`);
     for (const statement of list) {
-      const fresh = once(
-        statement.rows,
-        ({ ref, ...row }) => (ref ? `ref:${ref}` : `row:${row.date}|${row.amount}|${row.currency}|${row.payee}|${row.memo ?? ""}`),
-        keptRows,
-      );
+      const fresh = once(statement.rows, rowKey, keptRows);
       duplicates += statement.rows.length - fresh.length;
       rows.push(...fresh.map(({ ref: _ref, ...row }) => row));
       skipped.push(...once(statement.skipped, (s) => (s.ref ? `ref:${s.ref}` : `skip:${s.reason}|${s.raw}`), keptSkips));
@@ -304,7 +311,12 @@ export function prepare(result: ParseResult, { budgetCurrency, rates, ratesError
   const transactions: PreparedTransaction[] = [];
   for (const row of rows) {
     const skip = (reason: string) =>
-      skipped.push({ line: row.line ?? 0, reason, raw: `${row.date} | ${row.payee}${row.memo ? ` | ${row.memo}` : ""}` });
+      skipped.push({
+        line: row.line ?? 0,
+        ...(row.file ? { file: row.file } : {}),
+        reason,
+        raw: `${row.date} | ${row.payee}${row.memo ? ` | ${row.memo}` : ""}`,
+      });
     let amount = row.amount;
     let memo = row.memo;
     if (budgetCurrency && row.currency !== "" && row.currency !== budgetCurrency) {
@@ -334,7 +346,7 @@ export function prepare(result: ParseResult, { budgetCurrency, rates, ratesError
       currency: row.currency,
     });
   }
-  skipped.sort((a, b) => a.line - b.line);
+  skipped.sort((a, b) => (a.file ?? "").localeCompare(b.file ?? "") || a.line - b.line);
   return {
     transactions,
     skipped,
