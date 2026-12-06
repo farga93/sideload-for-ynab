@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Source of icon-maskable-512.png: full-bleed background, drawing inside the central safe circle (80% of the size). -->
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22a6c4"/><stop offset="1" stop-color="#0f4c5c"/></linearGradient></defs>
+  <rect width="512" height="512" fill="url(#bg)"/>
+  <g transform="translate(256 256) scale(0.76) translate(-274 -270)"><g transform="rotate(-8 230 250)"><rect x="140" y="110" width="200" height="270" rx="28" fill="#fff"/><g stroke="#b6d3da" stroke-width="18" stroke-linecap="round"><path d="M180 175 h120"/><path d="M180 220 h90"/><path d="M180 265 h110"/></g></g><circle cx="336" cy="356" r="74" fill="#f59e0b" stroke="#fff" stroke-width="14"/><g fill="none" stroke="#fff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"><path d="M336 318 v70"/><path d="M306 360 l30 30 l30 -30"/></g></g>
+</svg>

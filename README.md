@@ -115,7 +115,7 @@ To try it first without touching your real budget, point the IDs at a test plan 
 - **Yuh (Android):** export the CSV from the Yuh app and share it to *Sideload*. Don't open or re-save the CSV first: spreadsheet apps change its structure. With one Yuh account per currency in `ACCOUNTS`, a single send splits the export between them.
 - **BCV (PC):** download the camt.053 statements from BCV-net (one, or several selected: they come as a zip; enable camt.053 under *Preferences → CAMT - ISO*) or "Liste des opérations" as xlsx, open the app in a desktop browser, and choose the files. Both give the same `import_id`s, so you can switch from one to the other without duplicates; with camt.053, transfers get the counterparty's full name, which can differ from the payee of earlier xlsx imports.
 - **Other banks:** choose the export file; if the format is not recognized from its name, pick it in the *Bank format* list.
-- Check the list, press *Send to YNAB*, then approve the transactions in YNAB.
+- Check the list, press *Send to YNAB*, then *Open YNAB* to approve the transactions there (on Android it opens the YNAB app when installed, else the web app).
 
 ## Development
 

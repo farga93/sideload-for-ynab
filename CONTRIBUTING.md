@@ -49,4 +49,6 @@ Bank exports contain personal data: names, account numbers, card digits, salary,
 
 - Everything in the repository is in English: code, comments, docs, UI text.
 - Run `npm test` and `npm run typecheck` before opening a pull request.
+- App icons: edit `src/web/public/icon.svg` and `icon-maskable.svg` (drawing inside the central 80% circle), then render the PNGs, e.g. with Inkscape:
+  `inkscape icon.svg -w 512 -o icon-512.png`, `inkscape icon.svg -w 192 -o icon-192.png`, `inkscape icon-maskable.svg -w 512 -o icon-maskable-512.png` (in `src/web/public/`).
 - By contributing, you agree that your contribution is licensed under the [AGPL-3.0-or-later](LICENSE), like the rest of the project.

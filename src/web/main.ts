@@ -44,6 +44,8 @@ const el = {
   accountList: $<HTMLDivElement>("account-list"),
   accountHint: $<HTMLParagraphElement>("account-hint"),
   status: $<HTMLParagraphElement>("status"),
+  openYnabBox: $<HTMLParagraphElement>("open-ynab-box"),
+  openYnab: $<HTMLAnchorElement>("open-ynab"),
   review: $<HTMLElement>("review"),
   reviewTitle: $<HTMLHeadingElement>("review-title"),
   reviewTotal: $<HTMLParagraphElement>("review-total"),
@@ -722,6 +724,7 @@ async function send(): Promise<void> {
     el.formatBox.hidden = true;
     el.accountBox.hidden = true;
     setStatus(`${summary()}. Review and approve them in YNAB.`, "ok");
+    el.openYnabBox.hidden = false;
   } catch (e) {
     setStatus(`Sending failed: ${(e as Error).message}`, "error");
   } finally {
@@ -732,6 +735,8 @@ async function send(): Promise<void> {
 }
 
 function setStatus(text: string, kind?: "error" | "ok"): void {
+  // The "Open YNAB" link only follows a successful send: any later message hides it.
+  el.openYnabBox.hidden = true;
   el.status.textContent = text;
   el.status.className = kind ?? "";
 }
@@ -748,5 +753,11 @@ if ("serviceWorker" in navigator) {
 navigator.storage?.persist?.().catch(() => {
   /* best effort */
 });
+// On Android, open the YNAB app when it is installed (Chrome intent link), else the web app.
+if (/Android/i.test(navigator.userAgent)) {
+  el.openYnab.href =
+    "intent://app.ynab.com/#Intent;scheme=https;package=com.youneedabudget.evergreen.app;" +
+    `S.browser_fallback_url=${encodeURIComponent("https://app.ynab.com/")};end`;
+}
 void fetchAccounts();
 if (new URLSearchParams(location.search).has("shared")) void handleSharedFile();
